@@ -372,6 +372,16 @@ type Conn = {
   wokeIdle?: ReturnType<typeof setTimeout>; wokeAt?: number
   // when the caller last asked something (a request, or a page action done by the fast path)
   askedAt?: number
+  // A call outlives its connection (2026-11-27: a weak link reconnected five times in 25 min,
+  // each time losing what was being said and the answer not yet played). The page brings
+  // back the call's resume token; the new socket takes this data over (sock), the audio
+  // the server hadn't got is sent again, and what the page missed (log, after pageGot) is
+  // sent again. Parked: no socket, kept RESUME_MS. Only for pages that ask for it.
+  sock?: WS; device?: string; resume?: string
+  seq?: number; log?: { seq: number; m: string | Uint8Array; type?: string }[]; logBytes?: number; pageGot?: number
+  parked?: ReturnType<typeof setTimeout>; parkedAt?: number; ended?: boolean; readyMsg?: Record<string, unknown>
+  // What the link's last call lost when it dropped for good: told to the first request.
+  lost?: string
 }
 type Answers = 'voice' | 'sound' | 'silent'
 const ANSWERS: Answers[] = ['voice', 'sound', 'silent']
@@ -387,14 +397,37 @@ type RunEvents = {
   status: (text: string) => void
   end: (how: string, info?: Record<string, unknown>) => void
 }
-const out = (ws: WS, m: Record<string, unknown>) => { if (ws.readyState === 1) ws.send(JSON.stringify(m)) }
+// Everything to the page goes through here: to the call's socket now, and into the call's
+// log (a resumable call) so that what a dropped socket never delivered is sent again.
+// Not logged (nor counted by the page): replies and progress that are stale on a replay.
+const UNLOGGED = new Set(['hello', 'ready', 'rtt', 'heard', 'live', 'denied', 'expired', 'other_device'])
+const LOG_MAX_BYTES = 24 * 1024 * 1024
+function send(ws: WS, m: string | Uint8Array, type?: string) {
+  const d = ws.data, s = d.sock ?? ws
+  if (d.log && !(type && UNLOGGED.has(type))) {
+    d.seq = (d.seq ?? 0) + 1; d.log.push({ seq: d.seq, m, type })
+    d.logBytes = (d.logBytes ?? 0) + (typeof m === 'string' ? m.length : m.byteLength)
+    trimLog(d)
+  }
+  if (s.readyState === 1) s.send(m)
+}
+const out = (ws: WS, m: Record<string, unknown>) => send(ws, JSON.stringify(m), String(m.type))
+// What the page has got is dropped from the log; past LOG_MAX_BYTES the oldest goes too.
+function trimLog(d: Conn) {
+  const log = d.log; if (!log) return
+  let i = 0
+  while (i < log.length && (log[i].seq <= (d.pageGot ?? 0) || d.logBytes! > LOG_MAX_BYTES)) { const m = log[i].m; d.logBytes! -= typeof m === 'string' ? m.length : m.byteLength; i++ }
+  if (i) log.splice(0, i)
+}
+// The call goes on: with a socket, or parked waiting for the page to come back.
+const live = (ws: WS) => !ws.data.ended
 const shown = (l: Line) => ({ id: l.id, speaker: l.speaker, text: l.text, role: l.role, language: l.language, unclear: l.unclear || undefined })
 
 // The link still holds: not expired, not replaced by a newer /live. Picks up the
 // session id the topic may have advanced in Telegram, and its current mode.
 function linkHolds(ws: WS): boolean {
   const l = ownLink(loadLinks(), ws.data.uuid)
-  if (!l || linkExpired(l)) { out(ws, { type: l ? 'expired' : 'denied' }); ws.data.rec?.trace('auth', l ? 'link expired mid-call' : 'link revoked mid-call'); ws.close(); return false }
+  if (!l || linkExpired(l)) { out(ws, { type: l ? 'expired' : 'denied' }); ws.data.rec?.trace('auth', l ? 'link expired mid-call' : 'link revoked mid-call'); hangUp(ws); return false }
   if (l.sessionId) ws.data.sessionId = l.sessionId
   ws.data.permission = permissionArgs(l)
   if (l.model) ws.data.model = l.model
@@ -405,7 +438,8 @@ function linkHolds(ws: WS): boolean {
 function ask(ws: WS, said: string, ids: number[], how: string, carried = '') {
   const fresh = ws.data.call!.background(ws.data.hold.ids)
   const done = (ws.data.fastDone ?? []).splice(0).join('\n')
-  const background = [done, carried, fresh].filter(Boolean).join('\n')
+  const lost = ws.data.lost ?? ''; ws.data.lost = undefined
+  const background = [lost, done, carried, fresh].filter(Boolean).join('\n')
   const req: Req = { id: ++ws.data.reqs, said, ids, background, text: requestText(said, background) }
   ws.data.askedAt = Date.now()
   ws.data.rec?.trace('turn', `request ${req.id} (${how})${ws.data.run ? ', queued behind the running turn' : ''}`, { text: req.text })
@@ -459,7 +493,7 @@ function noticeTurn(ws: WS, req: Req) {
 // Run one request through claude, streaming events + spoken audio to the client.
 function runTurn(ws: WS, req: Req) {
   const gen = ++ws.data.gen
-  const alive = () => ws.data.gen === gen && ws.readyState === 1
+  const alive = () => ws.data.gen === gen && live(ws)
   const rec = ws.data.rec, call = ws.data.call!
   const t0 = Date.now()
   let firstText = 0
@@ -503,7 +537,7 @@ function runTurn(ws: WS, req: Req) {
       while (alive()) {
         while (sent < v.chunks.length && alive()) {
           if (!announced) { announced = true; call.speaking(v.text); out(ws, { type: 'audio', req: req.id, rate: v.rate }) }
-          ws.send(v.chunks[sent++])
+          send(ws, v.chunks[sent++])
         }
         if (v.done || !alive()) break
         await new Promise<void>(r => (v.wake = r)); v.wake = undefined
@@ -567,7 +601,7 @@ function startEvents(ws: WS) {
   if (!inBot() || ws.data.events) return
   const ac = ws.data.events = new AbortController()
   void (async () => {
-    while (!ac.signal.aborted && ws.readyState === 1) {
+    while (!ac.signal.aborted && live(ws)) {
       try {
         const token = readFileSync(API_TOKEN_FILE, 'utf8').trim()
         const res = await fetch(`http://local/v1/live/events?link=${encodeURIComponent(ws.data.uuid ?? '')}`,
@@ -602,7 +636,7 @@ const botApi = (method: string, path: string, body?: unknown) => fetch(`http://l
   ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
 } as RequestInit)
 async function sendTopics(ws: WS) {
-  if (!ws.data.desk || !inBot() || ws.readyState !== 1) return
+  if (!ws.data.desk || !inBot() || !live(ws)) return
   try {
     const res = await botApi('GET', `/v1/live/topics?link=${encodeURIComponent(ws.data.uuid ?? '')}`)
     if (!res.ok) return
@@ -796,7 +830,7 @@ function scheduleFlush(ws: WS, ms = QUIET_MS) {
 function flush(ws: WS, force: boolean) {
   const h = ws.data.hold
   if (h.timer) { clearTimeout(h.timer); h.timer = undefined }
-  if (!h.texts.length || ws.readyState !== 1) return
+  if (!h.texts.length || !live(ws)) return
   if (ws.data.held && !force) return                  // letting go of the button sends it
   const call = ws.data.call!, tracker = ws.data.tracker
   const text = h.texts.join(' ')
@@ -820,7 +854,7 @@ function flush(ws: WS, force: boolean) {
   if (!fast) { ask(ws, text, ids, how, carried); return }
   void (async () => {
     const r = await Promise.race([fast, Bun.sleep(FAST_EXTRA_MS).then(() => null)])
-    if (ws.readyState !== 1) return
+    if (!live(ws)) return
     const act = r ? fastAction(r, FAST_MIN) : null
     const rec = ws.data.rec
     if (!r) rec?.trace('fast', `no answer within the wait: to the desk`, { text })
@@ -950,7 +984,8 @@ function wokeIdle(ws: WS, at: number, ms = WOKE_IDLE_MS) {
   ws.data.wokeAt = at
   ws.data.wokeIdle = setTimeout(() => {
     ws.data.wokeIdle = undefined
-    if ((ws.data.askedAt ?? 0) >= at || ws.readyState !== 1) return
+    if ((ws.data.askedAt ?? 0) >= at || !live(ws)) return
+    if (ws.data.parked) return wokeIdle(ws, at, 1000)   // no audio while the page is away: wait for it
     const t = ws.data.tracker
     // Still talking: words not finished yet (anyone's: at a call's start whose voice is the
     // caller's is known only from the first finished piece, and a caller cut off there
@@ -1082,19 +1117,10 @@ const server = Bun.serve<Conn>({
     open(ws) { ws.data.lastIn = Date.now(); open.add(ws); ws.send(JSON.stringify({ type: 'hello' })) },
     close(ws) {
       open.delete(ws)
-      ws.data.run?.stop()
-      ws.data.events?.abort()
-      clearInterval(ws.data.topicsTimer); clearTimeout(ws.data.topicsSoon); clearTimeout(ws.data.queuedFor); clearTimeout(ws.data.woke); clearTimeout(ws.data.wokeIdle)
-      if (ws.data.photoKey) photoKeys.delete(ws.data.photoKey)
-      clearHeld(ws)
-      ws.data.stt?.close()
-      ws.data.opus?.free()
-      const rec = ws.data.rec
-      if (rec) {
-        const s = summarize(requestTimings(readTrace(rec.dir)))
-        if (s.requests) rec.trace('latency', latencyLine(s), s)
-        rec.close()
-      }
+      const d = ws.data
+      if (d.sock && d.sock !== ws) return   // an old socket of a call a new one has taken over
+      if (d.authed && d.resume && !d.ended) { park(ws); return }
+      endCall(ws)
     },
     message(ws, raw) {
       // One bad message must not take the server — and every call on it — down.
@@ -1106,6 +1132,85 @@ const server = Bun.serve<Conn>({
     },
   },
 })
+// ---- a call that outlives its connection ----
+const RESUME_MS = Number(process.env.LIVE_RESUME_MS ?? 60_000)
+const LOST_KEEP_MS = 15 * 60_000
+const calls = new Map<string, Conn>()                                // resume token -> call
+const lostByLink = new Map<string, { text: string; page: Record<string, unknown>; at: number }>()
+// The socket went (a weak link, a network switch, the screen off): the call goes on
+// without it (Soniox, the open words, a running turn and its answer, into the log)
+// for RESUME_MS, for the page to come back to.
+function park(ws: WS) {
+  const d = ws.data
+  d.parkedAt = Date.now()
+  d.rec?.trace('connection', `connection lost: the call is kept ${Math.round(RESUME_MS / 1000)} s for the page to come back`, { page_got: d.pageGot ?? 0, sent: d.seq ?? 0, audio_s: +((d.audioIn ?? 0) / 32000).toFixed(1) })
+  d.parked = setTimeout(() => endCall(ws, 'the page did not come back'), RESUME_MS)
+}
+// The page is back with the call's token: this socket takes the call over.
+function takeOver(ws: WS, d: Conn, got: number) {
+  const prev = d.sock
+  const away = d.parkedAt ? Date.now() - d.parkedAt : 0
+  clearTimeout(d.parked); d.parked = undefined; d.parkedAt = undefined
+  ;(ws as unknown as { data: Conn }).data = d
+  d.sock = ws; d.lastIn = Date.now()
+  if (prev && prev !== ws) { open.delete(prev); try { prev.close() } catch {} }
+  // the page starts a new Opus stream on each connection
+  d.opus?.free(); d.opus = undefined
+  if (Number.isFinite(got) && got > (d.pageGot ?? 0)) d.pageGot = got
+  trimLog(d)
+  const missed = (d.log ?? []).filter(e => e.seq > (d.pageGot ?? 0))
+  const gap = missed.length ? missed[0].seq - (d.pageGot ?? 0) - 1 : (d.seq ?? 0) - (d.pageGot ?? 0)
+  d.rec?.trace('connection', `the page is back after ${(away / 1000).toFixed(1)} s: the call goes on; ${missed.length} messages sent again${gap > 0 ? `, ${gap} too old to send` : ''}`, { page_got: d.pageGot ?? 0, audio_s: +((d.audioIn ?? 0) / 32000).toFixed(1) })
+  // as it is now: the mode or wake words may have changed by voice during the call
+  const c = d.call!, kws = SONIOX_KEY ? kwsFor(c.wake) : undefined
+  ws.send(JSON.stringify({ ...d.readyMsg, callMode: c.mode, wake: c.wake, others: c.othersMayCall, kws: kws || undefined, answers: d.answers, resumed: true, resume: d.resume, audioIn: d.audioIn ?? 0 }))
+  for (const e of missed) ws.send(e.m)
+}
+// The call ends: now (no resume, a revoked link, a new call on the link), or after RESUME_MS
+// without the page. What it lost then goes to the link's next call.
+function endCall(ws: WS, lostWhy?: string) {
+  const d = ws.data
+  if (d.ended) return
+  d.ended = true
+  clearTimeout(d.parked); d.parked = undefined
+  if (d.resume) calls.delete(d.resume)
+  if (lostWhy && d.uuid) {
+    const lost = lostOf(d)
+    if (lost) { lostByLink.set(d.uuid, { ...lost, at: Date.now() }); d.rec?.trace('connection', `call ended (${lostWhy}); the next call is told what was lost`, { text: lost.text }) }
+    else d.rec?.trace('connection', `call ended (${lostWhy}); nothing was lost`)
+  }
+  d.run?.stop()
+  d.events?.abort()
+  clearInterval(d.topicsTimer); clearTimeout(d.topicsSoon); clearTimeout(d.queuedFor); clearTimeout(d.woke); clearTimeout(d.wokeIdle)
+  if (d.photoKey) photoKeys.delete(d.photoKey)
+  clearHeld(ws)
+  d.stt?.close()
+  d.opus?.free()
+  const rec = d.rec
+  if (rec) {
+    const s = summarize(requestTimings(readTrace(rec.dir)))
+    if (s.requests) rec.trace('latency', latencyLine(s), s)
+    rec.close()
+  }
+}
+function hangUp(ws: WS) { endCall(ws); try { (ws.data.sock ?? ws).close() } catch {} }
+// What a call that dropped for good lost: words not yet sent, a request still being
+// answered, answers the page never got.
+function lostOf(d: Conn): { text: string; page: Record<string, unknown> } | null {
+  const said = [...d.hold.texts, d.tracker?.openText() ?? ''].filter(Boolean).join(' ').trim()
+  const unheard = (d.log ?? []).filter(e => e.seq > (d.pageGot ?? 0) && e.type === 'bot' && typeof e.m === 'string')
+    .map(e => { try { return String(JSON.parse(e.m as string).text ?? '') } catch { return '' } }).filter(Boolean).join(' ').trim()
+  const running = d.run && d.current ? d.current.req.said : ''
+  if (!said && !unheard && !running) return null
+  const cut = (t: string, n = 1500) => t.length > n ? t.slice(0, n) + '…' : t
+  const text = ['The last live call dropped (the connection was lost) before it ended.',
+    said && `The caller was still saying this, never sent: «${cut(said)}».`,
+    running && `Your answer to «${cut(running, 300)}» was cut off before it was done.`,
+    unheard && `Your answer never reached the caller: «${cut(unheard)}». Say it again if it still matters; don't say you already told them.`,
+  ].filter(Boolean).join(' ')
+  return { text, page: { said: said ? cut(said, 300) : undefined, answer: !!(unheard || running) } }
+}
+
 // Mic audio (16 kHz mono 16-bit PCM) in: the recording, the page's count, Soniox, the quiet.
 function audioIn(ws: WS, pcm: Uint8Array) {
   ws.data.rec?.audio(pcm)
@@ -1163,6 +1268,12 @@ function onMessage(ws: WS, raw: string | Buffer) {
         const device = claimDevice(link, msg.device)
         if (device === 'other' || device === 'missing') { out(ws, { type: device === 'other' ? 'other_device' : 'denied' }); ws.close(); return }
         if (device === 'bound') saveLinks(links)
+        // Back after a drop: this socket takes the call over.
+        const r = msg.resume && typeof msg.resume === 'object' ? msg.resume : null
+        const back = r && typeof r.token === 'string' ? calls.get(r.token) : undefined
+        if (back && !back.ended && back.uuid === msg.uuid && back.device === msg.device) { takeOver(ws, back, Number(r.got)); return }
+        // A new call on the link: one left waiting for its page is over (what it lost comes here).
+        for (const c of [...calls.values()]) if (c.uuid === msg.uuid && c.parked && c.sock) endCall(c.sock, 'a new call on this link')
         Object.assign(ws.data, { authed: true, uuid: msg.uuid, cwd: link.cwd, model: link.model, sessionId: link.sessionId, permission: permissionArgs(link), answers: answersFrom(msg.answers) ?? 'voice' })
         ws.data.call = new CallState()
         ws.data.vad = new Vad()
@@ -1189,7 +1300,13 @@ function onMessage(ws: WS, raw: string | Buffer) {
           ws.data.topicsTimer = setInterval(() => { if (!linkHolds(ws)) return; stampUsed(ws.data.uuid); void sendTopics(ws) }, TOPICS_EVERY_MS)
         } else ws.data.topicsTimer = setInterval(() => { if (linkHolds(ws)) stampUsed(ws.data.uuid) }, 60_000)
         const mode = ws.data.permission!.includes('--dangerously-skip-permissions') ? 'bypass' : ws.data.permission![ws.data.permission!.indexOf('--permission-mode') + 1]
-        out(ws, { type: 'ready', where: link.cwd, model: link.model || DEFAULT_MODEL, mode, callMode: ws.data.call.mode, wake: ws.data.call.wake, others: ws.data.call.othersMayCall, stt: SONIOX_KEY ? 'soniox' : 'browser', audio: ['pcm', 'opus'], desk: !!link.desk, pk: ws.data.photoKey, ...(link.user ? { me: link.user.id } : {}), ...(SONIOX_KEY && kwsFor(ws.data.call.wake) ? { kws: kwsFor(ws.data.call.wake) } : {}) })
+        const lost = lostByLink.get(msg.uuid); lostByLink.delete(msg.uuid)
+        const lostNow = lost && Date.now() - lost.at < LOST_KEEP_MS ? lost : undefined
+        if (lostNow) { ws.data.lost = lostNow.text; ws.data.rec.trace('connection', 'the last call on this link dropped: told to the first request', { text: lostNow.text }) }
+        if (msg.resume) { ws.data.resume = randomUUID(); ws.data.device = msg.device; ws.data.sock = ws; calls.set(ws.data.resume, ws.data) }
+        ws.data.readyMsg = { type: 'ready', where: link.cwd, model: link.model || DEFAULT_MODEL, mode, callMode: ws.data.call.mode, wake: ws.data.call.wake, others: ws.data.call.othersMayCall, stt: SONIOX_KEY ? 'soniox' : 'browser', audio: ['pcm', 'opus'], desk: !!link.desk, pk: ws.data.photoKey, ...(link.user ? { me: link.user.id } : {}), ...(SONIOX_KEY && kwsFor(ws.data.call.wake) ? { kws: kwsFor(ws.data.call.wake) } : {}) }
+        out(ws, { ...ws.data.readyMsg, ...(ws.data.resume ? { resume: ws.data.resume } : {}), ...(lostNow ? { lost: lostNow.page } : {}) })
+        if (ws.data.resume) { ws.data.log = []; ws.data.seq = 0; ws.data.logBytes = 0; ws.data.pageGot = 0 }
         return
       }
       if (!ws.data.authed) return
@@ -1336,7 +1453,9 @@ function onMessage(ws: WS, raw: string | Buffer) {
           const said = String(msg.keyword ?? '').slice(0, 80)
           rec.trace('voice', `wake phrase heard on the phone (${said}): mic on`)
           wokeIdle(ws, Date.now())
-          ws.data.woke = setTimeout(() => {
+          const notConfirmed = () => {
+            // no audio while the page is away: the wake is judged once it is back
+            if (ws.data.parked) { ws.data.woke = setTimeout(notConfirmed, 1000); return }
             ws.data.woke = undefined
             clearTimeout(ws.data.wokeIdle); ws.data.wokeIdle = undefined
             rec.trace('voice', `false wake: no wake word heard within ${WOKE_CONFIRM_MS / 1000} s, mic off again; what was heard since is dropped`)
@@ -1344,7 +1463,8 @@ function onMessage(ws: WS, raw: string | Buffer) {
             // Its words would otherwise wait in the open piece and join the next request.
             const t = ws.data.tracker, stt = ws.data.stt
             if (t && stt) { t.dropBefore(Math.max(stt.sentMs, t.openWordEnd() ?? 0)); stt.finalize() }
-          }, WOKE_CONFIRM_MS)
+          }
+          ws.data.woke = setTimeout(notConfirmed, WOKE_CONFIRM_MS)
           return
         }
         case 'playing': call.setPlaying(!!msg.on); rec.trace('page', msg.on ? 'playing the answer' : 'answer playback ended'); if (!msg.on) runQueued(ws); return
@@ -1353,12 +1473,20 @@ function onMessage(ws: WS, raw: string | Buffer) {
           const extra = msg.extra && typeof msg.extra === 'object' && JSON.stringify(msg.extra).length <= 2000 ? { extra: msg.extra } : {}
           rec.trace('page', String(msg.msg || '').slice(0, 500), extra); return
         }
-        case 'ping': return   // keeps the connection busy, so nothing on the way closes it as idle
+        // The page is closing: the call ends now, not kept for a page that won't come back.
+        case 'bye': rec.trace('page', 'page closed'); endCall(ws); return
+        case 'ping': pageGot(ws, msg.got); return   // keeps the connection busy, so nothing on the way closes it as idle
         // The page's round-trip check (every 2 s), answered at once: its time comes back as sent.
-        case 'rtt': out(ws, { type: 'rtt', t: Number(msg.t) || 0 }); return
+        case 'rtt': out(ws, { type: 'rtt', t: Number(msg.t) || 0 }); pageGot(ws, msg.got); return
       }
     }
   }
+}
+// How many of the call's messages the page has got (with its pings): those leave the log.
+function pageGot(ws: WS, got: unknown) {
+  const n = Number(got), d = ws.data
+  if (!d.log || !Number.isFinite(n) || n <= (d.pageGot ?? 0) || n > (d.seq ?? 0)) return
+  d.pageGot = n; trimLog(d)
 }
 // Close the connections whose page has gone quiet.
 const open = new Set<WS>()
@@ -1377,6 +1505,7 @@ setInterval(() => sweepStale(), Math.min(15_000, Math.max(200, STALE_MS / 4)))
 // server never did.
 for (const sig of ['SIGTERM', 'SIGINT'] as const) process.on(sig, () => {
   for (const ws of open) { ws.data.rec?.trace('connection', `server stopping (${sig})`); ws.data.rec?.close(); try { ws.close(1012, 'restarting') } catch {} }
+  for (const d of calls.values()) if (d.parked) { d.rec?.trace('connection', `server stopping (${sig}) while the page was away`); d.rec?.close() }
   process.exit(0)
 })
 process.on('uncaughtException', e => console.error(`[live] uncaught: ${e instanceof Error ? e.stack : e}`))

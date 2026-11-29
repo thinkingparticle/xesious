@@ -357,43 +357,64 @@ function answerText(req, text){ const a=answerFor(req)
   a.bubble.textContent += (a.bubble.textContent?' ':'')+text; if(atBottom()) log.scrollTop=log.scrollHeight }
 function answerDone(req, stopped){ const a=answers.get(req); if(!a || !a.typing.parentNode) return; a.typing.remove()
   if(stopped) a.wrap.append(el('div','think','stopped')); else if(!a.bubble && !a.wrap.querySelector('.think,.tool')) a.wrap.append(el('div','msg sys','(no answer)')) }
+// The connection went (or was given up on): try again. With a call to come back to,
+// what is playing goes on and the answers stay as they are.
+function lost(){
+  callReady=false; lagShow(0); setDot('err')
+  if(!resumeTok){ running.clear(); showStop(); hush() }
+  if(final) return
+  const wait=Math.min(10000, 500*2**retry++)
+  if(retry===1) pendingSys('connection lost — reconnecting…')
+  retryTimer=setTimeout(connect, wait)
+}
+// Give up on a connection that has stopped answering: the browser can take long to call it closed.
+function dropSocket(why, extra){
+  trace(why, extra); const s=ws; s.onclose=s.onmessage=s.onerror=null; try{ s.close() }catch{}; lost()
+}
 function showStop(){ $('#stop').classList.toggle('show', running.size>0 || botSpeaking) }
 
 // ---- connection ----
 // The connection comes back by itself: a phone switching networks, the screen going
 // off, or the server restarting all close it. Only a refused link stops it.
 let started=false, final=false, retry=0, retryTimer=null, everReady=false
+// The call outlives a dropped connection (live/server.ts keeps it RESUME_MS): the page
+// comes back with its token and how many of the call's messages it got (gotN, also told
+// with each ping), and gets the rest; the mic audio the server hadn't got (pcmLog) is
+// sent again. Not counted: what the server doesn't keep for a replay.
+let resumeTok=null, gotN=0, counting=false, lastMsgAt=0, openedAt=0
+const UNCOUNTED=new Set(['hello','ready','rtt','heard','live','denied','expired','other_device'])
 function connect(){
   if(!uuid){ sys('No session link. Get one with /live in your Telegram topic.'); setDot('err'); return }
   clearTimeout(retryTimer)
   ws = new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws`); ws.binaryType='arraybuffer'
+  counting=false; lastMsgAt=openedAt=performance.now()
   setDot('busy'); if(!everReady) pendingSys('connecting…')
-  ws.onopen = ()=> ws.send(JSON.stringify({type:'auth', uuid, device:deviceToken(), agent:navigator.userAgent, answers:answersMode, mode:callMode, net:netInfo()}))
-  ws.onclose= ()=>{
-    callReady=false; lagShow(0)
-    setDot('err'); running.clear(); showStop(); hush()
-    if(final) return
-    const wait=Math.min(10000, 500*2**retry++)
-    if(retry===1) pendingSys('connection lost — reconnecting…')
-    retryTimer=setTimeout(connect, wait)
-  }
+  ws.onopen = ()=> ws.send(JSON.stringify({type:'auth', uuid, device:deviceToken(), agent:navigator.userAgent, answers:answersMode, mode:callMode, net:netInfo(), resume: resumeTok ? {token:resumeTok, got:gotN} : true}))
+  ws.onclose= lost
   ws.onerror= ()=> setDot('err')
   ws.onmessage = ev=>{
-    if(typeof ev.data!=='string') return playChunk(ev.data)
+    lastMsgAt=performance.now()
+    if(typeof ev.data!=='string'){ if(counting) gotN++; return playChunk(ev.data) }
     const m=JSON.parse(ev.data)
+    if(counting && !UNCOUNTED.has(m.type)) gotN++
     switch(m.type){
-      case 'ready': useOpus=!!opusCfg && Array.isArray(m.audio) && m.audio.includes('opus'); encReset(); kwsCfg=m.kws||null; if(Array.isArray(m.wake)) wake=m.wake; othersOn=!!m.others; paintMode(); clearPending(); callReady=true; sentBytes=0; heardS=0; stt=m.stt; paintWakeMic(); if(!micOn) startSpotting(); document.body.classList.toggle('desk', !!m.desk); me=m.me??null; photoKey=m.pk||''
+      case 'ready': useOpus=!!opusCfg && Array.isArray(m.audio) && m.audio.includes('opus'); encReset(); kwsCfg=m.kws||null; if(Array.isArray(m.wake)) wake=m.wake; othersOn=!!m.others; paintMode(); clearPending(); stt=m.stt
+        counting=true; resumeTok=m.resume||null
+        if(m.resumed){ callReady=true; resend(Number(m.audioIn)||0) } else { gotN=0; pcmLog=[]; callReady=true; sentBytes=0; heardS=0 } paintWakeMic(); if(!micOn) startSpotting(); document.body.classList.toggle('desk', !!m.desk); me=m.me??null; photoKey=m.pk||''
         if(m.desk && viewing!==null) ws.send(JSON.stringify({type:'view', topic:viewing}))
         $('#sub').textContent=(m.model||'')+(m.where && !m.desk?'  ·  '+m.where:''); chip('#mode', m.mode); setDot('on')
-        if(retry){
+        if(m.resumed){ trace('call resumed after a drop', {audio_s:+((Number(m.audioIn)||0)/32000).toFixed(1), got:gotN}); sys('reconnected — the call goes on') }
+        else if(retry){
           sys('reconnected')
+          running.clear(); showStop(); hush()
           // a new call on the server: its lines and requests are numbered afresh
           for(const [,l] of lines){ l.el.onclick=null; l.el.classList.remove('heard') }
           lines.clear(); for(const [r] of answers) answerDone(r, true); answers.clear()
           mainSpeaker=null; chip('#me','')
           if(started && stt==='soniox') startMic()
         }
-        else if(!everReady) sys(stt==='soniox' ? 'connected — Farsi and English; the first voice heard is you (tap any line to change)' : 'connected — browser speech recognition (English)')
+        else if(!everReady && !m.lost) sys(stt==='soniox' ? 'connected — Farsi and English; the first voice heard is you (tap any line to change)' : 'connected — browser speech recognition (English)')
+        if(m.lost) sys('⚠️ The last call dropped before it ended'+(m.lost.said?': you were saying “'+m.lost.said+'”':'')+(m.lost.answer?(m.lost.said?', and an answer didn’t reach you':': an answer didn’t reach you'):'')+'. It goes along with your next request.')
         retry=0; everReady=true
         if(!started) $('#start').style.display='flex'
         break
@@ -410,7 +431,7 @@ function connect(){
       case 'lines': interim.style.display='none'; for(const l of m.lines){ heardLine(l); if(l.role==='me') callLine('you: '+l.text) } break
       case 'main': mainSpeaker=m.speaker; chip('#me', mainSpeaker==null?'':'you = speaker '+mainSpeaker); restyle(); break
       case 'waiting': for(const id of m.ids) lineState(id,'…'); break
-      case 'heard': heardS=m.s; break
+      case 'heard': heardS=m.s; trimPcm(); break
       case 'rtt': if(m.t) rtts.push(performance.now()-m.t); break
       case 'mic': if(m.on===false) micOffByVoice(Number(m.ms)||0, m.why); break
       case 'answers': if(m.byVoice && ANSWERS[m.mode] && m.mode!==answersMode){ answersMode=m.mode; try{ localStorage.setItem(answersKey, m.mode) }catch{}; paintAnswers(); if(answersMode!=='voice') hush(); sys(ANSWERS[m.mode]+', switched by voice') } break
@@ -498,7 +519,7 @@ async function openMic(){
     mic.style.setProperty('--lvl', level.toFixed(3))
     mutedTalk(!live && level>0.35)
     health.made++
-    if(live && ws?.readyState===1){ sendAudio(e.data.pcm); health.sent++ }
+    if(live && (ws?.readyState===1 || resumeTok)){ sendAudio(e.data.pcm); health.sent++ }
     else if(wasLive) encFlush()
     wasLive=live
     if(!live) spot(e.data.pcm); else wakeRing.length=0
@@ -518,7 +539,7 @@ const health={made:0, sent:0, at:performance.now(), clock:0}
 // The connection, in the same line every 10 s: round trips (a ping every 2 s, answered at
 // once by the server), pings with no answer yet, what was uploaded, and in which format.
 let rtts=[], pingsOut=0, upBytes=0
-setInterval(()=>{ if(ws?.readyState===1){ try{ ws.send(JSON.stringify({type:'rtt', t:performance.now()})); pingsOut++ }catch{} } }, 2000)
+setInterval(()=>{ if(ws?.readyState===1){ try{ ws.send(JSON.stringify({type:'rtt', t:performance.now(), got:counting?gotN:undefined})); pingsOut++ }catch{} } }, 2000)
 function rttSummary(){
   const r=rtts.splice(0).sort((a,b)=>a-b), lost=Math.max(0, pingsOut-r.length); pingsOut=0
   return r.length ? {n:r.length, min:Math.round(r[0]), med:Math.round(r[r.length>>1]), max:Math.round(r[r.length-1]), unanswered:lost} : {n:0, unanswered:lost}
@@ -542,8 +563,9 @@ let opusCfg=null, useOpus=false, enc=null, encTs=0, encOut=[], encTimer=0, wasLi
 ;(async()=>{ if(!('AudioEncoder' in window)) return
   for(const c of OPUS_CFGS){ try{ const r=await AudioEncoder.isConfigSupported(c); if(r.supported){ opusCfg=c; return } }catch{} } })()
 function sendAudio(pcm){
-  if(ws?.readyState!==1) return
-  if(callReady) sentBytes+=pcm.byteLength
+  if(resumeTok){ pcmLog.push({at:sentBytes, pcm}); pcmBytes+=pcm.byteLength; sentBytes+=pcm.byteLength; trimPcm() }
+  else if(callReady) sentBytes+=pcm.byteLength
+  if(ws?.readyState!==1 || (resumeTok && !callReady)) return
   if(useOpus && encode(pcm)) return
   ws.send(pcm); upBytes+=pcm.byteLength
 }
@@ -568,24 +590,46 @@ function encReset(){ try{ enc?.close() }catch{}; enc=null; encTs=0; encOut=[]; c
 function opusFail(e){ if(!useOpus) return; trace('opus encoder failed: raw audio from now', {error:String(e?.message||e).slice(0,200)}); useOpus=false; opusCfg=null; encReset() }
 // Audio that isn't arriving. The server says how much it has got (heard, each second
 // of it); far less than was sent means the upload has stalled somewhere on the way, and
-// the call would just go quiet. Said at once, and past LAG_RECONNECT_S the connection
-// is made again.
-const LAG_WARN_S=4, LAG_RECONNECT_S=12
+// the call would just go quiet. Said at once; the connection is made again only when
+// the server has stopped answering at all (DEAD_S), and the call carries on.
+const LAG_WARN_S=4, DEAD_S=12
 let callReady=false, sentBytes=0, heardS=0
+// Mic audio the server hasn't said it got: [{at (bytes into the call), pcm}], at most PCM_KEEP_S.
+const PCM_KEEP_S=90
+let pcmLog=[], pcmBytes=0
+function trimPcm(){
+  const heard=Math.floor(heardS*32000)-3200
+  while(pcmLog.length && (pcmLog[0].at+pcmLog[0].pcm.byteLength<=heard || pcmBytes>PCM_KEEP_S*32000)){ pcmBytes-=pcmLog[0].pcm.byteLength; pcmLog.shift() }
+}
+// Back on the call: the audio from where the server's count ends goes again.
+function resend(from){
+  const back=pcmLog.splice(0); pcmBytes=0; sentBytes=from; heardS=from/32000
+  let n=0
+  for(const e of back){ const end=e.at+e.pcm.byteLength; if(end<=from) continue
+    const off=Math.max(0, from-e.at)&~1; const p=off? e.pcm.slice(off) : e.pcm; n+=p.byteLength; sendAudio(p) }
+  if(n) trace('mic audio the server had not got: sent again', {s:+(n/32000).toFixed(1)})
+}
 function lagShow(behind){
   const l=$('#lag'); if(!l) return
   if(behind<LAG_WARN_S){ l.hidden=true; return }
   l.hidden=false; l.textContent=`⚠️ Your audio isn't reaching the server (${Math.round(behind)} s behind). Check your connection.`
 }
 setInterval(()=>{
-  if(!callReady || ws?.readyState!==1) return lagShow(0)
-  const behind=sentBytes/32000-heardS
-  lagShow(behind)
-  if(behind>=LAG_RECONNECT_S){
-    trace('audio not arriving: reconnecting', {sent_s:+(sentBytes/32000).toFixed(1), heard_s:heardS})
-    sys(`your audio stopped reaching the server (${Math.round(behind)} s behind) — reconnecting`)
-    callReady=false; try{ ws.close() }catch{}
+  if(ws?.readyState!==1) return lagShow(0)
+  // Slow is not dead: while the server still answers, wait (the warning says so). Reconnect
+  // only when nothing at all has come back for DEAD_S (it answers a ping every 2 s), on a
+  // call or on a connection still waiting for one (a reconnect onto a link still dead).
+  const quiet=(performance.now()-lastMsgAt)/1000
+  if(quiet>=DEAD_S){
+    if(callReady) sys(`no answer from the server for ${Math.round(quiet)} s — reconnecting`)
+    return dropSocket('no word from the server: reconnecting', {quiet_s:Math.round(quiet), ready:callReady, sent_s:+(sentBytes/32000).toFixed(1), heard_s:heardS})
   }
+  if(!callReady){
+    // connected, but the call never came (its auth lost on the way): try again
+    if(performance.now()-openedAt>=DEAD_S*1000 && !final) dropSocket('no call after connecting: reconnecting', {s:Math.round((performance.now()-openedAt)/1000)})
+    return lagShow(0)
+  }
+  lagShow(sentBytes/32000-heardS)
 }, 1000)
 // Talking with the mic off: the button turns amber, and the hint says so.
 let level=0, loudSince=0, mutedOn=false
@@ -726,7 +770,9 @@ addEventListener('keyup', e=>{ if(e.code!=='Space' || typing(e.target)) return; 
 addEventListener('blur', ()=>talk(false))
 $('#stop').onclick=()=>{ hush(); ws?.send(JSON.stringify({type:'interrupt'})) }
 
-setInterval(()=>{ if(ws?.readyState===1) ws.send(JSON.stringify({type:'ping'})) }, 20000)
+setInterval(()=>{ if(ws?.readyState===1) ws.send(JSON.stringify({type:'ping', got:counting?gotN:undefined})) }, 20000)
+// Closing the page ends the call at once (not kept for a page that won't come back).
+addEventListener('pagehide', e=>{ if(!e.persisted && ws?.readyState===1){ try{ ws.send(JSON.stringify({type:'bye'})) }catch{} } })
 document.addEventListener('visibilitychange', ()=>{ if(!document.hidden && ws?.readyState===3 && !final){ retry=0; connect() } })
 
 for(const g of document.querySelectorAll('#start .modes button')) g.onclick=()=>startCall(g.dataset.mode)

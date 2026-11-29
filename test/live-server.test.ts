@@ -36,12 +36,13 @@ chmodSync(STUB, 0o755)
 let sonioxSock: ServerWebSocket<unknown> | null = null
 let sonioxConfig: any = null
 let sonioxBytes = 0
+let sonioxOpens = 0
 let finalizes = 0
 const soniox = Bun.serve({
   port: 0, hostname: '127.0.0.1',
   fetch(req, srv) { return srv.upgrade(req) ? undefined : new Response('no', { status: 400 }) },
   websocket: {
-    open(ws) { sonioxSock = ws },
+    open(ws) { sonioxSock = ws; sonioxOpens++ },
     message(ws, m) {
       if (typeof m !== 'string') { sonioxBytes += m.byteLength; return }
       if (m === '') return   // end of stream
@@ -84,15 +85,20 @@ function say(speaker: string, text: string, confidence?: number) {
 }
 
 // --- the page ---
-type Client = { ws: WebSocket; got: any[]; wait: (pred: (m: any) => boolean, ms?: number) => Promise<any> }
+// n: the call's messages got, counted as the page counts them (for a resume)
+type Client = { ws: WebSocket; got: any[]; n: () => number; wait: (pred: (m: any) => boolean, ms?: number) => Promise<any> }
 let port = 0
-async function client(device: string, uuid = UUID): Promise<Client> {
+const UNCOUNTED = new Set(['hello', 'ready', 'rtt', 'heard', 'live', 'denied', 'expired', 'other_device'])
+async function client(device: string, uuid = UUID, auth: Record<string, unknown> = {}, from = 0): Promise<Client> {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`)
   const got: any[] = []
+  let n = from, counting = false
   const waiters: { pred: (m: any) => boolean; res: (m: any) => void }[] = []
   ws.onmessage = e => {
-    if (typeof e.data !== 'string') return
+    if (typeof e.data !== 'string') { if (counting) n++; return }
     const m = JSON.parse(e.data); got.push(m)
+    if (counting && !UNCOUNTED.has(m.type)) n++
+    if (m.type === 'ready') counting = true
     for (const w of [...waiters]) if (w.pred(m)) { waiters.splice(waiters.indexOf(w), 1); w.res(m) }
   }
   const wait = (pred: (m: any) => boolean, t = 8000) => new Promise<any>((res, rej) => {
@@ -100,8 +106,8 @@ async function client(device: string, uuid = UUID): Promise<Client> {
     waiters.push({ pred, res }); setTimeout(() => rej(new Error(`timed out; got ${JSON.stringify(got.map(m => m.type))}`)), t)
   })
   await new Promise(r => (ws.onopen = r))
-  ws.send(JSON.stringify({ type: 'auth', uuid, device }))
-  return { ws, got, wait }
+  ws.send(JSON.stringify({ type: 'auth', uuid, device, ...auth }))
+  return { ws, got, n: () => n, wait }
 }
 const prompts = () => existsSync(PROMPTS) ? readFileSync(PROMPTS, 'utf8').trim().split('\n').map(l => JSON.parse(l)) : []
 
@@ -111,7 +117,7 @@ beforeAll(async () => {
   server = spawn(process.execPath, ['run', join(import.meta.dir, '..', 'live', 'server.ts')], {
     env: { ...process.env, LIVE_PORT: '0', LIVE_TTS: 'off', LIVE_LINKS_FILE: LINKS, LIVE_CALLS_DIR: CALLS, CLAUDE_BIN: STUB,
       SONIOX_API_KEY: 'test-key', LIVE_SONIOX_URL: `ws://127.0.0.1:${soniox.port}`, LIVE_QUIET_MS: '150', LIVE_MAX_WAIT_MS: '1500', LIVE_END_SILENCE_MS: '1300',
-      LIVE_KWS_DIR: KWS, LIVE_WOKE_CONFIRM_MS: '1200', LIVE_WOKE_IDLE_MS: '1500', OPENROUTER_API_KEY: 'test-or', LIVE_FAST_URL: `http://127.0.0.1:${decider.port}` },
+      LIVE_KWS_DIR: KWS, LIVE_WOKE_CONFIRM_MS: '1200', LIVE_WOKE_IDLE_MS: '1500', LIVE_RESUME_MS: '1500', OPENROUTER_API_KEY: 'test-or', LIVE_FAST_URL: `http://127.0.0.1:${decider.port}` },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   port = await new Promise<number>((res, rej) => {
@@ -563,6 +569,79 @@ test('the call is recorded: mic audio, and a trace of every step', async () => {
   const stages = new Set(trace.map(t => t.stage))
   for (const s of ['auth', 'audio', 'soniox', 'speaker', 'heard', 'decide', 'turn', 'claude', 'stop', 'call']) expect(stages).toContain(s)
   expect(trace.find(t => t.stage === 'speaker' && /picked speaker 2/.test(t.msg))).toBeDefined()
+})
+
+const newestTrace = () => { const d = readdirSync(CALLS).sort().at(-1)!; return readFileSync(join(CALLS, d, 'trace.jsonl'), 'utf8') }
+async function sonioxAfter(opens: number) { for (let i = 0; i < 100 && sonioxOpens <= opens; i++) await Bun.sleep(20); expect(sonioxOpens).toBeGreaterThan(opens) }
+
+test('a dropped connection does not end the call: the page comes back to it, gets what it missed, and says where its audio got to', async () => {
+  const opens = sonioxOpens
+  const a = await client(D1, UUID, { resume: true })
+  const ready = await a.wait(m => m.type === 'ready')
+  expect(ready.resume).toMatch(/^[0-9a-f-]{36}$/)
+  a.ws.send(new Uint8Array(32000 * 1.2))   // some quiet, heard
+  await sonioxAfter(opens)
+  await a.wait(m => m.type === 'heard')
+  const got = a.n()
+  a.ws.close()
+  await Bun.sleep(200)
+  // the page is away: Soniox is still on, and what was said is answered into the call's log
+  say('1', 'How far is the moon?')
+  for (let i = 0; i < 100 && !prompts().some(p => p.prompt.includes('How far is the moon?')); i++) await Bun.sleep(30)
+  await Bun.sleep(300)
+  expect(newestTrace()).toContain('connection lost: the call is kept')
+  const b = await client(D1, UUID, { resume: { token: ready.resume, got } }, got)
+  const back = await b.wait(m => m.type === 'ready')
+  expect(back).toMatchObject({ resumed: true, resume: ready.resume, audioIn: 38400 })
+  expect(await b.wait(m => m.type === 'bot')).toMatchObject({ text: 'Answer one.' })
+  expect(b.got.find(m => m.type === 'lines').lines[0]).toMatchObject({ text: 'How far is the moon?' })
+  expect(sonioxOpens).toBe(opens + 1)   // the same stream: speaker numbers go on
+  expect(newestTrace()).toContain('the page is back after')
+  // and it acks: the server keeps only what the page hasn't got
+  b.ws.send(JSON.stringify({ type: 'rtt', t: 1, got: b.n() }))
+  await b.wait(m => m.type === 'rtt')
+  b.ws.send(JSON.stringify({ type: 'bye' }))
+  await Bun.sleep(100); b.ws.close()
+  await Bun.sleep(200)
+  expect(newestTrace()).not.toContain('the next call is told')
+})
+
+test('a call whose page does not come back ends; the next call, and its first request, are told what was lost', async () => {
+  const opens = sonioxOpens
+  const a = await client(D1, UUID, { resume: true })
+  await a.wait(m => m.type === 'ready')
+  a.ws.send(new Uint8Array(3200))
+  await sonioxAfter(opens)
+  partial('1', 'Book a table for')
+  await a.wait(m => m.type === 'live')
+  a.ws.close()
+  await Bun.sleep(1800)   // LIVE_RESUME_MS
+  expect(newestTrace()).toContain('call ended (the page did not come back); the next call is told what was lost')
+  const b = await client(D1, UUID, { resume: true })
+  const ready = await b.wait(m => m.type === 'ready')
+  expect(ready.lost).toMatchObject({ said: 'Book a table for' })
+  b.ws.send(new Uint8Array(3200))
+  await sonioxAfter(opens + 1)
+  say('1', 'Is it still raining?')
+  await b.wait(m => m.type === 'turn_end')
+  const p = prompts().at(-1)!.prompt
+  expect(p).toContain('Is it still raining?')
+  expect(p).toContain('The last live call dropped')
+  expect(p).toContain('«Book a table for»')
+  b.ws.send(JSON.stringify({ type: 'bye' }))
+  await Bun.sleep(100); b.ws.close()
+})
+
+test('a new call on the link ends one still waiting for its page', async () => {
+  const a = await client(D1, UUID, { resume: true })
+  await a.wait(m => m.type === 'ready')
+  a.ws.close()
+  await Bun.sleep(200)
+  const b = await client(D1, UUID, { resume: true })
+  await b.wait(m => m.type === 'ready')
+  const traces = readdirSync(CALLS).sort().slice(-2).map(d => readFileSync(join(CALLS, d, 'trace.jsonl'), 'utf8'))
+  expect(traces[0]).toContain('call ended (a new call on this link); nothing was lost')
+  b.ws.send(JSON.stringify({ type: 'bye' })); await Bun.sleep(100); b.ws.close()
 })
 
 test('an expired link is refused at the door', async () => {

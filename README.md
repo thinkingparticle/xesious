@@ -616,9 +616,15 @@ this is for holding a conversation.
   `bun live/replay.ts state/live-calls/<call> --languages en,fa --endpoint 2000`.
 - **Audio that isn't arriving is said, not silent.** The server tells the page how
   much audio it has received; when the page is 4 s ahead of that (an upload stalled
-  on a slow link), it says *"Your audio isn't reaching the server"*, and at 12 s it
-  reconnects. A page that has sent nothing (not even its 20 s ping) for a minute has
-  its call closed (`LIVE_STALE_MS`), and a stopped server records each call's end.
+  on a slow link), it says *"Your audio isn't reaching the server"*, and waits: it
+  reconnects only when the server stops answering at all (12 s). A page that has sent
+  nothing (not even its 20 s ping) for a minute has its connection closed
+  (`LIVE_STALE_MS`), and a stopped server records each call's end.
+- **A dropped connection doesn't end the call.** The server keeps the call a minute
+  (`LIVE_RESUME_MS`): speech recognition, unfinished words and a running answer go on.
+  The page comes back to it, gets the messages and answers it missed, and sends again
+  the mic audio the server hadn't got. A call whose page doesn't come back tells the
+  next call, and its first request, what was lost (words not sent, an answer not heard).
 - **No domain needed.** The first `/live` starts the server and a
   [Cloudflare quick tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/trycloudflare/)
   in front of it (`live/tunnel.ts`): an `https://<random>.trycloudflare.com` address,

@@ -72,6 +72,8 @@ export class TokenTracker {
     }
     return end
   }
+  // The open piece's words, as said so far.
+  openText(): string { return [...this.final, ...this.pending].map(t => t.text).join('').trim() }
   // How long nobody has said a word while the piece stays open (audio ms); null if
   // the open piece is empty.
   silenceMs(): number | null {
