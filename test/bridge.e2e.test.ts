@@ -2543,6 +2543,33 @@ describe('/voice in reply to a message reads that message out', () => {
     })
   }, 25000)
 
+  test('a report sent as a Markdown file is read from the file, its caption first', async () => {
+    const realFetch = globalThis.fetch
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const m = String(input?.url ?? input).match(/^https:\/\/api\.telegram\.org\/file\/bot[^/]+\/documents\/(.+)$/)
+      const f = m && [...fakeFiles.values()].find(x => x.name === decodeURIComponent(m[1]))
+      return f ? new Response(new Uint8Array(f.data)) : realFetch(input, init)
+    }) as any
+    fakeFiles.set('report-md', { name: 'weekly-report.md', data: Buffer.from('# Weekly report\n\n## Prices\n\nThe price of apples rose this week.\n') })
+    try {
+      await withDump('spoken-reply-md.json', async dump => {
+        const cs = await replyVoice(1487, { message_id: 777005, caption: 'The weekly report.', document: { file_id: 'report-md', file_unique_id: 'r1', file_name: 'weekly-report.md', mime_type: 'text/markdown', file_size: 60 } })
+        expect(sends(cs).some(c => String(c.payload.text).includes('no words'))).toBe(false)
+        const units = JSON.parse(readFileSync(dump, 'utf8')) as { text: string; kind: string }[]
+        const all = units.map(u => u.text).join(' ')
+        expect(all.indexOf('The weekly report.')).toBeLessThan(all.indexOf('apples'))
+        expect(all).toContain('The price of apples rose this week.')
+        expect(units.some(u => u.kind === 'heading' && u.text.startsWith('Prices'))).toBe(true)
+      })
+    } finally { globalThis.fetch = realFetch; fakeFiles.clear() }
+  }, 25000)
+
+  test('a file that is not text is not downloaded, and says it has no words', async () => {
+    const cs = await replyVoice(1488, { message_id: 777006, document: { file_id: 'zip-1', file_unique_id: 'z1', file_name: 'data.zip', file_size: 60 } })
+    expect(cs.some(c => c.method === 'getFile')).toBe(false)
+    expect(sends(cs).some(c => String(c.payload.text).includes('no words to read out'))).toBe(true)
+  }, 15000)
+
   test('/voice not in reply is still the keyboard', async () => {
     const cs = await incoming(1485, '/voice')
     expect(sends(cs).some(c => c.payload?.reply_markup?.inline_keyboard)).toBe(true)

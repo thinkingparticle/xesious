@@ -4909,11 +4909,33 @@ async function warnNoVoice(ctx: Context, threadId: number | undefined, key: stri
 // else, the message's own words. Someone else's words go through the normaliser too,
 // which is why it runs with no tools (STATELESS_NOTOOLS).
 async function speakMessage(ctx: Context, threadId: number | undefined, key: string, re: any): Promise<void> {
-  const text = answerOf(ctx.chat!.id, threadId, re.message_id) ?? incomingText(re)
+  let text = answerOf(ctx.chat!.id, threadId, re.message_id) ?? incomingText(re)
+  // A report sent as a file (a Markdown or text document): the file is what is read,
+  // after its caption (2026-11-24: a long report came as an .md and had "no words").
+  if (!answerOf(ctx.chat!.id, threadId, re.message_id) && readableDoc(re.document)) {
+    try { text = [incomingText(re), await docText(ctx, re.document)].filter(t => t.trim()).join('\n\n') }
+    catch (e) { await send(ctx, threadId, `🎙 I could not open that file to read it out: ${e instanceof Error ? e.message : e}`, true); return }
+  }
   if (!stripMd(text).trim()) { await send(ctx, threadId, '🎙 That message has no words to read out.', true); return }
   console.log(`[voice] reading out #${re.message_id} in ${key} (${text.length} chars)`)
   void enqueue(`${key}#voice`, () => speakAnswer(ctx, threadId, key, text, 'full', re.message_id)
     .then(ok => { if (!ok) void warnNoVoice(ctx, threadId, key, true) }))
+}
+
+// A document /voice can read: Markdown or plain text, small enough to be words, not data.
+const READ_DOC_MAX = 1024 * 1024
+function readableDoc(d: any): boolean {
+  if (!d?.file_id) return false
+  const name = String(d.file_name ?? '').toLowerCase(), mime = String(d.mime_type ?? '').toLowerCase()
+  return (/\.(md|markdown|txt)$/.test(name) || /^text\/(markdown|plain|x-markdown)$/.test(mime)) && !(d.file_size > READ_DOC_MAX)
+}
+async function docText(ctx: Context, d: any): Promise<string> {
+  const dir = mkdtempSync(join(tmpdir(), 'xesious-read-'))
+  try {
+    const path = await fetchTelegramFile(ctx.api, d.file_id, ext => join(dir, 'doc' + ext))
+    if (statSync(path).size > READ_DOC_MAX) throw new Error(`it is over ${fmtBytes(READ_DOC_MAX)}`)
+    return readFileSync(path, 'utf8')
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 }
 
 // A speech task, so it can be cancelled and tidied.
