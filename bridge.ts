@@ -5224,7 +5224,7 @@ async function speakChunked(ctx: Context, threadId: number | undefined, key: str
             // edits messages that already carry media — so it is deleted, which is
             // what makes the quiet path one bubble instead of five.
             await clearStatus(ctx, task)
-            await sendReadAlong(ctx, threadId, key, task, units, timings, o.full, o.seconds, m?.message_id ?? replyTo)
+            await sendReadAlong(ctx, threadId, key, task, units, timings, o.full, o.seconds, m?.message_id ?? replyTo, text)
           })
         } else if (o.done) {
           if (typeof o.expect === 'number' && typeof o.spoke === 'number' && o.spoke !== o.expect) {
@@ -5254,7 +5254,7 @@ async function speakChunked(ctx: Context, threadId: number | undefined, key: str
                 await ctx.api.editMessageCaption(ctx.chat!.id, first,
                   { caption: fullAudioCaption(seconds, toc, CAPTION_MAX) } as any).catch(() => {})
               }
-              await sendReadAlong(ctx, threadId, key, task, units, timings, single, seconds, first ?? replyTo)
+              await sendReadAlong(ctx, threadId, key, task, units, timings, single, seconds, first ?? replyTo, text)
             })
           }
         }
@@ -5391,7 +5391,7 @@ async function tidySpeech(ctx: Context, task: SpeechTask): Promise<number> {
 // embedded so the file works with no network, like the plain answer.html.
 async function sendReadAlong(ctx: Context, threadId: number | undefined, key: string, task: SpeechTask,
                              units: SpeechUnit[], timings: UnitTiming[], oggPath: string,
-                             seconds: number, replyTo?: number): Promise<void> {
+                             seconds: number, replyTo?: number, md?: string): Promise<void> {
   if (task.cancelled || !timings.length || !READALONG_MAX_MIN) return
   // Only for answers that ALSO arrived as answer.md/.html. Every voice note used to
   // get a page, so a thirty-second reply came with a document to open — the page is
@@ -5422,7 +5422,7 @@ async function sendReadAlong(ctx: Context, threadId: number | undefined, key: st
   try {
     const uri = `data:audio/ogg;base64,${readFileSync(oggPath).toString('base64')}`
     const file = join(dir, 'answer-readalong.html')
-    writeFileSync(file, readAlongHtml('Answer', units, timings, uri))
+    writeFileSync(file, readAlongHtml('Answer', units, timings, uri, md))
     // Threaded to the full audio message, which is the closest Telegram allows to
     // sending the two together: sendMediaGroup refuses to mix an audio with a
     // document ("Documents and audio files can be only grouped in an album with

@@ -595,7 +595,9 @@ export function paradeeVoice(id: string): string {
   return PARADEE_SPEAKERS.find(v => v.slice(0, 2) === id.slice(0, 2)) ?? 'af_heart'
 }
 
-export type SpeechBlock = { kind: 'heading' | 'para' | 'item' | 'skip'; text: string }
+// line/lineEnd: the source lines [line, lineEnd) it came from, so the read-along page can
+// highlight the answer's own rendered block (a list item, a table) for it.
+export type SpeechBlock = { kind: 'heading' | 'para' | 'item' | 'skip'; text: string; line?: number; lineEnd?: number }
 
 // A short spoken stand-in for something that should not be read aloud. Reading a
 // punctuation-dense code block to someone is worse than telling them it is there.
@@ -636,7 +638,11 @@ export function speechBlocks(md: string): SpeechBlock[] {
     const t = text.replace(/\s+/g, ' ').trim()
     if (t) out.push({ kind, text: t })
   }
+  // each pass of the loop reads one block's lines: what it pushed came from [from, i)
+  let from = 0, n0 = 0
+  const lines_ = () => { for (let k = n0; k < out.length; k++) { out[k].line = from; out[k].lineEnd = i } }
   while (i < lines.length) {
+    lines_(); from = i; n0 = out.length
     const line = lines[i]
     if (/^\s*```/.test(line)) {                       // fenced code: not read out
       const start = i; i++
@@ -673,6 +679,7 @@ export function speechBlocks(md: string): SpeechBlock[] {
     if (isTitle(para)) { push('heading', para[0]); push('para', joinLines(para.slice(1))); continue }
     push('para', joinLines(para))
   }
+  lines_()
   return out
 }
 
@@ -796,9 +803,27 @@ export function fullAudioCaption(totalSec: number, toc: { at: number; title: str
 // and the script is inline, so the file works with no network and no CDN. That is
 // also the constraint — a data URI is base64, so it costs about a third more than
 // the .ogg, which is why the caller caps how long an answer gets one of these.
-export function readAlongHtml(title: string, units: SpeechUnit[], timings: UnitTiming[], audioDataUri: string): string {
+// The answer rendered as its .html is, each block given the time it is spoken at: the
+// units whose block starts inside it, or, for a block no unit starts in (a list item's
+// second line), the unit that runs through it. A block nobody speaks stays untimed.
+export function timedAnswerHtml(md: string, units: SpeechUnit[], timings: UnitTiming[]): string {
+  const timed = units.map((u, i) => ({ u, t: timings[i] })).filter(x => x.t && x.u.line !== undefined)
+  return markdownToHtml(md, { lines: true }).replace(/ data-l="(\d+)" data-le="(\d+)"/g, (_m, a, b) => {
+    const l = Number(a), le = Number(b)
+    let hit = timed.filter(x => x.u.line! >= l && x.u.line! < le)
+    if (!hit.length) hit = timed.filter(x => x.u.line! <= l && (x.u.lineEnd ?? x.u.line! + 1) > l)
+    if (!hit.length) return ''
+    const start = Math.min(...hit.map(x => x.t.start)), end = Math.max(...hit.map(x => x.t.end))
+    return ` data-start="${start.toFixed(2)}" data-end="${end.toFixed(2)}"`
+  })
+}
+
+export function readAlongHtml(title: string, units: SpeechUnit[], timings: UnitTiming[], audioDataUri: string, md?: string): string {
   const esc = escapeHtml
-  const body = units.map((u, i) => {
+  // With the answer's own Markdown: the page is the answer as its .html shows it (lists,
+  // tables, bold, code), each block timed from the units it was spoken as (2026-11-24:
+  // the page had lost every bullet and spaced out each sentence).
+  const body = md !== undefined && units.some(u => u.line !== undefined) ? timedAnswerHtml(md, units, timings) : units.map((u, i) => {
     const t = timings[i]
     if (!t) return ''
     const tag = u.kind === 'heading' ? 'h3' : 'p'
@@ -813,9 +838,11 @@ export function readAlongHtml(title: string, units: SpeechUnit[], timings: UnitT
   // is rendered at all: an empty menu is worse than no menu, which is the rule
   // fullAudioCaption already follows.
   const toc = speechToc(units, timings)
+  // the side column too, on a wide screen, with three sections or more
+  const side = toc.length >= TOC_MIN
   const sheet = toc.map(e =>
-    `<li><button class="s" data-at="${e.at.toFixed(2)}">` +
-    `<span class="st">${fmtDuration(e.at)}</span><span class="sl">${esc(e.title)}</span></button></li>`).join('\n')
+    `<li><button class="s t" data-at="${e.at.toFixed(2)}">` +
+    `<span class="st tt">${fmtDuration(e.at)}</span><span class="sl">${esc(e.title)}</span></button></li>`).join('\n')
   return [
     '<!doctype html>',
     '<html dir="auto"><head><meta charset="utf-8">',
@@ -863,12 +890,25 @@ export function readAlongHtml(title: string, units: SpeechUnit[], timings: UnitT
     '  border-radius: 5px; }',
     '.s:hover, .s.on { background: rgba(127,127,127,.16); }',
     '.st { opacity: .6; font-variant-numeric: tabular-nums; }',
+    ...ANSWER_CSS,
+    // the answer's own blocks are what is timed: the highlight and the tap go on each
+    '[data-start] { cursor: pointer; border-radius: 5px; transition: background-color .15s ease; }',
+    '[data-start].on { background: rgba(255,214,0,.28); box-shadow: inset 3px 0 0 rgba(255,193,7,.9); }',
+    '@media (prefers-color-scheme: dark) { [data-start].on { background: rgba(255,214,0,.16); } }',
+    'li[data-start], p[data-start], blockquote[data-start] { padding: .1em .35em; margin-inline: -.35em; }',
+    // Wide: the sections stand beside the text (out of the bar), and the chip is not needed.
+    ...(side ? [`@media (min-width: ${TOC_WIDE}) {`,
+      '  #sheet, #sheet[hidden] { display: block; position: fixed; top: 2rem; inset-inline-start: calc(50% - 23rem - 17rem);',
+      '    width: 15rem; max-height: calc(100vh - 4rem); overflow: auto; border: 0; margin: 0; font-size: .9rem; }',
+      '  #chip { display: none; } }'] : []),
     '</style></head><body>',
     // Above the text now: it used to sit under a header that is no longer there.
     '<p class="hint">Tap any line to jump there.</p>',
     body,
+    // outside the bar: the bar's blur would hold a fixed side column inside itself
+    toc.length && side ? '<nav id="sheet" hidden aria-label="Contents"><ol>\n' + sheet + '\n</ol></nav>' : '',
     '<header>',
-    toc.length ? '<nav id="sheet" hidden><ol>\n' + sheet + '\n</ol></nav>' : '',
+    toc.length && !side ? '<nav id="sheet" hidden><ol>\n' + sheet + '\n</ol></nav>' : '',
     toc.length ? '<button id="chip" aria-expanded="false"><span id="cur"></span><span id="caret">&#9662;</span></button>' : '',
     '<audio id="a" controls preload="metadata" src="' + audioDataUri + '"></audio>',
     '</header>',
@@ -876,14 +916,16 @@ export function readAlongHtml(title: string, units: SpeechUnit[], timings: UnitT
     '(function(){',
     'var a=document.getElementById("a");',
     'var bar=document.querySelector("header");',
-    'var us=[].slice.call(document.querySelectorAll(".u"));',
+    'var us=[].slice.call(document.querySelectorAll("[data-start]"));',
     'us.forEach(function(u){u.addEventListener("click",function(){a.currentTime=parseFloat(u.dataset.start)||0;a.play();});});',
     // A TOC row is a second control pointing at a block that already seeks: set the
     // time, bring the heading into view, and the existing highlight follows the
     // playhead on its own. Seeking AND scrolling is two lines, not a feature.
     'var chip=document.getElementById("chip"),sheet=document.getElementById("sheet");',
     'var secs=[].slice.call(document.querySelectorAll(".s"));',
-    'function openSheet(v){if(!sheet)return;sheet.hidden=!v;chip.setAttribute("aria-expanded",v?"true":"false");}',
+    'function openSheet(v){if(!sheet)return;sheet.hidden=!v;chip.setAttribute("aria-expanded",v?"true":"false");',
+    // a sheet outside the bar opens just above it
+    ' if(sheet.parentNode!==bar)sheet.style.cssText=v&&!matchMedia("(min-width: ' + TOC_WIDE + ')").matches?"display:block;position:fixed;left:.5rem;right:.5rem;bottom:"+(bar.getBoundingClientRect().height+6)+"px;max-height:50vh;overflow:auto;background:Canvas;border:1px solid rgba(127,127,127,.3);border-radius:10px;padding:.3rem;z-index:5":"";}',
     'if(chip)chip.addEventListener("click",function(){openSheet(sheet.hidden);});',
     'secs.forEach(function(s){s.addEventListener("click",function(){',
     ' a.currentTime=parseFloat(s.dataset.at)||0;',
@@ -984,7 +1026,7 @@ export function speechChunkSeconds(index: number): number {
 // same model was handed whole blocks of text and asked to preserve their structure.
 // Timings are one per unit, so the count staying fixed is not a nicety: the index and
 // the page both index into it.
-export type SpeechUnit = { text: string; gap: number; kind: SpeechBlock['kind']; speak?: string }
+export type SpeechUnit = { text: string; gap: number; kind: SpeechBlock['kind']; speak?: string; line?: number; lineEnd?: number }
 
 // Does this unit contain anything a phonemiser is known to get wrong?
 //
@@ -1052,7 +1094,8 @@ export function speechUnits(md: string): SpeechUnit[] {
     const gap = SPEECH_GAPS[b.kind]
     // A heading or a placeholder is one utterance by definition — never split, and
     // it keeps the longest pause because it is what introduces everything after it.
-    if (b.kind === 'heading' || b.kind === 'skip') { out.push({ text: spoken, gap, kind: b.kind }); continue }
+    const at = b.line === undefined ? {} : { line: b.line, lineEnd: b.lineEnd }
+    if (b.kind === 'heading' || b.kind === 'skip') { out.push({ text: spoken, gap, kind: b.kind, ...at }); continue }
     const runs: string[] = []
     for (const sentence of sentences(spoken)) {
       const last = runs[runs.length - 1]
@@ -1064,7 +1107,7 @@ export function speechUnits(md: string): SpeechUnit[] {
     runs.forEach((text, i) => {
       // Only the LAST run carries the block's pause; a break inside a block gets a
       // short breath, which is what a full stop already sounds like in speech.
-      out.push({ text, gap: i === runs.length - 1 ? gap : 0.18, kind: b.kind })
+      out.push({ text, gap: i === runs.length - 1 ? gap : 0.18, kind: b.kind, ...at })
     })
   }
   return out
@@ -1505,12 +1548,19 @@ function inlineMd(raw: string): string {
 const isTableDelim = (l: string) => l.includes('|') && /^[ \t:|-]*-[ \t:|-]*$/.test(l)
 const rowCells = (l: string) => l.replace(/^\s*\|/, '').replace(/\|\s*$/, '').split('|').map(c => c.trim())
 
-export function markdownToHtml(md: string): string {
+// opts.lines: each block element says which source lines it came from (data-l, data-le),
+// for the read-along page to time it. Headings always get an id (h-1, h-2…) for the
+// table of contents.
+export function markdownToHtml(md: string, opts: { lines?: boolean } = {}): string {
   const lines = md.split('\n')
   const out: string[] = []
-  let i = 0
+  let i = 0, hn = 0
+  // the source lines of the block now being read, as attributes
+  let at = 0
+  const L = (to = i) => opts.lines ? ` data-l="${at}" data-le="${to}"` : ''
   while (i < lines.length) {
     const line = lines[i]
+    at = i
 
     if (/^\s*```/.test(line)) {                        // fenced code: verbatim, escaped
       const lang = line.replace(/^\s*```/, '').trim()
@@ -1519,7 +1569,7 @@ export function markdownToHtml(md: string): string {
       while (i < lines.length && !/^\s*```/.test(lines[i])) body.push(lines[i++])
       i++
       const cls = lang ? ' class="lang-' + escapeHtml(lang) + '"' : ''
-      out.push('<pre><code' + cls + '>' + escapeHtml(body.join('\n')) + '</code></pre>')
+      out.push('<pre' + L() + '><code' + cls + '>' + escapeHtml(body.join('\n')) + '</code></pre>')
       continue
     }
     if (line.includes('|') && i + 1 < lines.length && isTableDelim(lines[i + 1])) {
@@ -1529,54 +1579,143 @@ export function markdownToHtml(md: string): string {
       while (i < lines.length && lines[i].includes('|') && lines[i].trim()) rows.push(rowCells(lines[i++]))
       // dir="auto" per CELL, not per table: a table of Persian labels against English
       // identifiers needs each side resolved from its own first strong character.
-      out.push('<table><thead><tr>' + head.map(c => '<th dir="auto">' + inlineMd(c) + '</th>').join('') +
+      out.push('<table' + L() + '><thead><tr>' + head.map(c => '<th dir="auto">' + inlineMd(c) + '</th>').join('') +
         '</tr></thead><tbody>' +
         rows.map(r => '<tr>' + r.map(c => '<td dir="auto">' + inlineMd(c) + '</td>').join('') + '</tr>').join('') +
         '</tbody></table>')
       continue
     }
     const h = line.match(/^(#{1,6})\s+(.*)$/)
-    if (h) { out.push('<h' + h[1].length + ' dir="auto">' + inlineMd(h[2]) + '</h' + h[1].length + '>'); i++; continue }
+    if (h) { i++; out.push('<h' + h[1].length + ' id="h-' + (++hn) + '" dir="auto"' + L() + '>' + inlineMd(h[2]) + '</h' + h[1].length + '>'); continue }
     if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(line)) { out.push('<hr>'); i++; continue }
     if (/^\s*>/.test(line)) {
       const body: string[] = []
       while (i < lines.length && /^\s*>/.test(lines[i])) body.push(lines[i++].replace(/^\s*>\s?/, ''))
-      out.push('<blockquote dir="auto">' + inlineMd(body.join(' ')) + '</blockquote>')
+      out.push('<blockquote dir="auto"' + L() + '>' + inlineMd(body.join(' ')) + '</blockquote>')
       continue
     }
     if (/^\s*[-*+]\s+/.test(line)) {
       const items: string[] = []
       while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+        at = i
         const raw = lines[i++].replace(/^\s*[-*+]\s+/, '')
         const t = raw.match(/^\[([ xX])\]\s*(.*)$/)
         // A task list keeps its checkbox, as a real disabled input.
-        items.push(t
+        items.push('<li dir="auto"' + L() + '>' + (t
           ? '<input type="checkbox" disabled' + (t[1].trim() ? ' checked' : '') + '> ' + inlineMd(t[2])
-          : inlineMd(raw))
+          : inlineMd(raw)) + '</li>')
       }
-      out.push('<ul>' + items.map(x => '<li dir="auto">' + x + '</li>').join('') + '</ul>')
+      out.push('<ul>' + items.join('') + '</ul>')
       continue
     }
     if (/^\s*\d+[.)]\s+/.test(line)) {
       const items: string[] = []
+      // the list's own numbers, so a list split by a paragraph (1. … text … 2.) keeps them
+      const first = Number(line.match(/^\s*(\d+)/)![1])
       while (i < lines.length && /^\s*\d+[.)]\s+/.test(lines[i])) {
-        items.push(inlineMd(lines[i++].replace(/^\s*\d+[.)]\s+/, '')))
+        at = i
+        items.push('<li dir="auto"' + L(i + 1) + '>' + inlineMd(lines[i++].replace(/^\s*\d+[.)]\s+/, '')) + '</li>')
       }
-      out.push('<ol>' + items.map(x => '<li dir="auto">' + x + '</li>').join('') + '</ol>')
+      out.push('<ol' + (first !== 1 ? ` start="${first}"` : '') + '>' + items.join('') + '</ol>')
       continue
     }
     if (!line.trim()) { i++; continue }
     const para: string[] = []
     while (i < lines.length && lines[i].trim() &&
            !/^\s*(```|>|#{1,6}\s|[-*+]\s|\d+[.)]\s)/.test(lines[i])) para.push(lines[i++])
-    out.push('<p dir="auto">' + inlineMd(para.join('\n')).replace(/\n/g, '<br>') + '</p>')
+    out.push('<p dir="auto"' + L() + '>' + inlineMd(para.join('\n')).replace(/\n/g, '<br>') + '</p>')
   }
   return out.join('\n')
 }
 
+// How an answer's blocks look, on the answer page and on the read-along page alike.
+const ANSWER_CSS = [
+  'h1,h2,h3,h4 { line-height: 1.25; margin: 1.6em 0 .5em; }',
+  'code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .9em; }',
+  'pre { background: rgba(127,127,127,.12); padding: .8rem 1rem; border-radius: 6px; overflow-x: auto; }',
+  'pre code { font-size: .85em; }',
+  // Code is LTR even inside an RTL document, or a shell pipeline reads backwards.
+  // isolate keeps an inline identifier from reordering the prose around it.
+  'pre { direction: ltr; text-align: left; }',
+  'code { direction: ltr; unicode-bidi: isolate; }',
+  'blockquote { margin: 1em 0; padding: .2em 1em; border-inline-start: 3px solid rgba(127,127,127,.4); }',
+  'table { border-collapse: collapse; margin: 1em 0; display: block; overflow-x: auto; }',
+  'th, td { border: 1px solid rgba(127,127,127,.35); padding: .4rem .6rem; text-align: start; vertical-align: top; }',
+  'th { background: rgba(127,127,127,.12); }',
+  'hr { border: 0; border-top: 1px solid rgba(127,127,127,.35); margin: 2em 0; }',
+  'img { max-width: 100%; }',
+  'li { margin: .2em 0; }',
+]
+
+// ---- a table of contents beside a long answer (G, 2026-11-24) ----
+// From the answer's h1-h3, only with at least TOC_MIN of them (a short answer gets none).
+// On a wide screen a column beside the text that stays in view and marks where you
+// are; on a phone a button that opens the list over the page.
+const TOC_MIN = 3
+export type TocEntry = { id: string; level: number; title: string; at?: number }
+export function pageToc(bodyHtml: string): TocEntry[] {
+  const out: TocEntry[] = []
+  for (const m of bodyHtml.matchAll(/<h([1-3]) id="(h-\d+)"[^>]*>([\s\S]*?)<\/h\1>/g))
+    out.push({ id: m[2], level: Number(m[1]), title: m[3].replace(/<[^>]+>/g, '').trim() })   // already escaped
+  return out.length >= TOC_MIN ? out : []
+}
+// The text is 46rem wide and centred; the column needs 16rem beside it.
+const TOC_WIDE = '80rem'
+const TOC_CSS = [
+  '#toc { font-size: .88rem; line-height: 1.35; z-index: 5; }',
+  '#toc ol { list-style: none; margin: 0; padding: 0; }',
+  '#toc .t { display: block; width: 100%; text-align: start; background: none; border: 0; font: inherit; cursor: pointer;',
+  '  color: inherit; text-decoration: none; opacity: .72; padding: .32rem .5rem; border-radius: 5px; }',
+  '#toc .t:hover { opacity: 1; background: rgba(127,127,127,.1); }',
+  '#toc .t.on { opacity: 1; font-weight: 600; background: rgba(127,127,127,.16); }',
+  '#toc .l2 { padding-inline-start: 1.1rem; } #toc .l3 { padding-inline-start: 1.9rem; }',
+  '#toc .tt { opacity: .6; font-variant-numeric: tabular-nums; margin-inline-end: .5rem; font-weight: 400; }',
+  `@media (min-width: ${TOC_WIDE}) {`,
+  '  #toc { position: fixed; top: 2rem; inset-inline-start: calc(50% - 23rem - 17rem); width: 15rem;',
+  '    max-height: calc(100vh - 4rem); overflow: auto; }',
+  '  #tocbtn { display: none; } }',
+  `@media not (min-width: ${TOC_WIDE}) {`,
+  '  #toc { display: none; position: fixed; inset-inline: .6rem; bottom: var(--below, 4.2rem); max-height: 55vh; overflow: auto;',
+  '    background: Canvas; border: 1px solid rgba(127,127,127,.3); border-radius: 10px; padding: .4rem;',
+  '    box-shadow: 0 6px 24px rgba(0,0,0,.18); }',
+  '  #toc.open { display: block; } }',
+  '#tocbtn { position: fixed; inset-inline-end: 1rem; bottom: calc(1rem + env(safe-area-inset-bottom)); z-index: 6;',
+  '  border: 1px solid rgba(127,127,127,.35); border-radius: 999px; padding: .55rem .9rem; font: inherit; font-size: .9rem;',
+  '  background: color-mix(in srgb, Canvas 90%, transparent); color: inherit; cursor: pointer; backdrop-filter: blur(6px); }',
+]
+// Rows are links to the headings; with a time (the read-along page) they are buttons
+// that seek the audio there.
+export function tocNav(toc: TocEntry[]): string {
+  return '<nav id="toc" aria-label="Contents"><ol>\n' + toc.map(e => e.at === undefined
+    ? `<li><a class="t l${e.level}" href="#${e.id}">${e.title}</a></li>`
+    : `<li><button class="t l${e.level}" data-at="${e.at.toFixed(2)}"><span class="tt">${fmtDuration(e.at)}</span>${e.title}</button></li>`).join('\n') + '\n</ol></nav>'
+}
+const TOC_BUTTON = '<button id="tocbtn" aria-controls="toc" aria-expanded="false">&#9776; Contents</button>'
+// The answer page: the section scrolled to is marked; the phone's button opens the list,
+// and a row (or a tap elsewhere) closes it.
+const TOC_SCROLL_JS = [
+  '(function(){',
+  'var toc=document.getElementById("toc"),btn=document.getElementById("tocbtn");',
+  'var links=[].slice.call(toc.querySelectorAll("a.t"));',
+  'var hs=links.map(function(l){return document.getElementById(l.getAttribute("href").slice(1));});',
+  'function open(v){toc.classList.toggle("open",v);btn.setAttribute("aria-expanded",v?"true":"false");}',
+  'btn.addEventListener("click",function(e){e.stopPropagation();open(!toc.classList.contains("open"));});',
+  'document.addEventListener("click",function(e){if(!toc.contains(e.target))open(false);});',
+  'links.forEach(function(l){l.addEventListener("click",function(){open(false);});});',
+  'var cur=null;',
+  // the last heading past the top third; at the end of the page, the last one in view
+  'function spy(){var hit=0,end=scrollY+innerHeight>=document.documentElement.scrollHeight-4;',
+  ' if(scrollY>8)for(var i=0;i<hs.length;i++){if(hs[i]&&hs[i].getBoundingClientRect().top<innerHeight*(end?0.85:0.3))hit=i;}',
+  ' var l=links[hit];if(l===cur)return;if(cur)cur.classList.remove("on");cur=l;cur.classList.add("on");',
+  ' var r=l.getBoundingClientRect(),t=toc.getBoundingClientRect();if(r.top<t.top||r.bottom>t.bottom)l.scrollIntoView({block:"nearest"});}',
+  'addEventListener("scroll",spy,{passive:true});spy();',
+  '})();',
+]
+
 // A self-contained page: inline style, no CDN, no external font. The file is opened
 // from disk and often offline, so anything remote would simply fail to load.
 export function htmlDocument(title: string, bodyHtml: string): string {
+  const toc = pageToc(bodyHtml)
   return [
     '<!doctype html>',
     // No lang: the model writes in whatever language the user did, and claiming
@@ -1591,23 +1730,12 @@ export function htmlDocument(title: string, bodyHtml: string): string {
     ':root { color-scheme: light dark; }',
     'body { max-width: 46rem; margin: 2rem auto; padding: 0 1rem;',
     '  font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }',
-    'h1,h2,h3,h4 { line-height: 1.25; margin: 1.6em 0 .5em; }',
-    'code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .9em; }',
-    'pre { background: rgba(127,127,127,.12); padding: .8rem 1rem; border-radius: 6px; overflow-x: auto; }',
-    'pre code { font-size: .85em; }',
-    // Code is LTR even inside an RTL document, or a shell pipeline reads backwards.
-    // isolate keeps an inline identifier from reordering the prose around it.
-    'pre { direction: ltr; text-align: left; }',
-    'code { direction: ltr; unicode-bidi: isolate; }',
-    'blockquote { margin: 1em 0; padding: .2em 1em; border-inline-start: 3px solid rgba(127,127,127,.4); }',
-    'table { border-collapse: collapse; margin: 1em 0; display: block; overflow-x: auto; }',
-    'th, td { border: 1px solid rgba(127,127,127,.35); padding: .4rem .6rem; text-align: start; vertical-align: top; }',
-    'th { background: rgba(127,127,127,.12); }',
-    'hr { border: 0; border-top: 1px solid rgba(127,127,127,.35); margin: 2em 0; }',
-    'img { max-width: 100%; }',
+    ...ANSWER_CSS,
+    ...(toc.length ? TOC_CSS : []),
     '</style></head>',
     '<body>',
     bodyHtml,
+    ...(toc.length ? [tocNav(toc), TOC_BUTTON, '<script>', ...TOC_SCROLL_JS, '</script>'] : []),
     '</body></html>',
     '',
   ].join('\n')

@@ -476,7 +476,7 @@ describe('readAlongHtml', () => {
     for (const e of toc) {
       // The row's target and the block's own offset are the same string, which is what
       // makes "seek the audio and scroll the page" the two lines it is.
-      expect(page).toContain(`class="s" data-at="${e.at.toFixed(2)}"`)
+      expect(page).toContain(`class="s t" data-at="${e.at.toFixed(2)}"`)
       expect(page).toContain(`data-start="${e.at.toFixed(2)}"`)
       expect(page).toContain(e.title)
     }
@@ -491,6 +491,63 @@ describe('readAlongHtml', () => {
     expect(page).not.toContain('id="sheet"')
     // The script still has to run — the highlight does not depend on the chip.
     expect(page).toContain('a.addEventListener("timeupdate",tick)')
+  })
+})
+
+describe('the read-along page is the answer as written, each block timed', () => {
+  const md = '## Plan\n\nWe do two things:\n\n- First, the **lease**.\n- Then the move.\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nDone.'
+  const un = speechUnits(md)
+  const ti = un.map((_, i) => ({ start: i * 10, end: i * 10 + 9 }))
+  const page = readAlongHtml('x', un, ti, 'data:,', md)
+  const at = (text: string) => un.findIndex(u => u.text.includes(text))
+  test('bullets stay a list, bold stays bold, a table stays a table', () => {
+    expect(page).toMatch(/<ul><li dir="auto" data-start="[\d.]+" data-end="[\d.]+">First, the <strong>lease<\/strong>\.<\/li>/)
+    expect(page).toContain('<table data-start=')
+    expect(page).toContain('<th dir="auto">a</th>')
+    expect(page).not.toContain('class="u"')
+  })
+  test("each block is timed from the units it was spoken as, and seeks there", () => {
+    expect(page).toContain(`<h2 id="h-1" dir="auto" data-start="${ti[at('Plan')].start.toFixed(2)}"`)
+    expect(page).toContain(`data-start="${ti[at('Then the move')].start.toFixed(2)}" data-end="${ti[at('Then the move')].end.toFixed(2)}">Then the move.</li>`)
+    expect(page).toContain(`<table data-start="${ti[at('A table')].start.toFixed(2)}"`)
+    expect(page).toContain('querySelectorAll("[data-start]")')
+  })
+  test('the line-by-line page is still there for units with no source lines', () => {
+    const old = readAlongHtml('x', [{ text: 'Plain.', gap: 0, kind: 'para' }], [{ start: 0, end: 1 }], 'data:,', 'Plain.')
+    expect(old).toContain('<p class="u" data-start="0.00"')
+  })
+})
+
+describe('a table of contents beside a long answer', () => {
+  const md = '# Report\n\nIntro.\n\n## Prices\n\nUp.\n\n## Wages\n\nFlat.\n\n### Detail\n\nMore.'
+  test('the answer page gets one from three headings: links, levels, the phone button, and the section marked as you scroll', () => {
+    const doc = htmlDocument('Answer', markdownToHtml(md))
+    expect(doc).toContain('<nav id="toc" aria-label="Contents">')
+    expect(doc).toContain('<a class="t l1" href="#h-1">Report</a>')
+    expect(doc).toContain('<a class="t l3" href="#h-4">Detail</a>')
+    expect(doc).toContain('id="tocbtn"')
+    expect(doc).toContain('@media (min-width: 80rem)')
+    expect(doc).toContain('addEventListener("scroll",spy')
+    expect(doc).not.toMatch(/https?:\/\//)
+  })
+  test('a short answer gets none', () => {
+    const doc = htmlDocument('Answer', markdownToHtml('# One\n\nText.\n\n## Two\n\nMore.'))
+    expect(doc).not.toContain('id="toc"')
+    expect(doc).not.toContain('tocbtn')
+  })
+  test('a heading title is escaped once, not twice', () => {
+    const doc = htmlDocument('Answer', markdownToHtml('# A & B\n\n## C\n\n## D'))
+    expect(doc).toContain('href="#h-1">A &amp; B</a>')
+  })
+  test('the read-along page puts its sections beside the text on a wide screen, outside the player bar', () => {
+    const un = speechUnits(md), ti = un.map((_, i) => ({ start: i * 5, end: i * 5 + 4 }))
+    const page = readAlongHtml('x', un, ti, 'data:,', md)
+    expect(page.indexOf('<nav id="sheet"')).toBeLessThan(page.indexOf('<header>'))
+    expect(page).toContain('#sheet, #sheet[hidden] { display: block; position: fixed;')
+    // two sections only: the sheet stays in the bar, as before
+    const md2 = '## A\n\nx\n\n## B\n\ny', un2 = speechUnits(md2)
+    const p2 = readAlongHtml('x', un2, un2.map((_, i) => ({ start: i, end: i + 1 })), 'data:,', md2)
+    expect(p2.indexOf('<nav id="sheet"')).toBeGreaterThan(p2.indexOf('<header>'))
   })
 })
 
@@ -1354,8 +1411,10 @@ describe('markdownToHtml — per-block direction', () => {
 
 describe('markdownToHtml — the constructs an answer actually uses', () => {
   test('headings', () => {
-    expect(markdownToHtml('# One')).toBe('<h1 dir="auto">One</h1>')
-    expect(markdownToHtml('### Three')).toBe('<h3 dir="auto">Three</h3>')
+    // each with an id, for the table of contents
+    expect(markdownToHtml('# One')).toBe('<h1 id="h-1" dir="auto">One</h1>')
+    expect(markdownToHtml('### Three')).toBe('<h3 id="h-1" dir="auto">Three</h3>')
+    expect(markdownToHtml('# One\n\n## Two')).toContain('<h2 id="h-2" dir="auto">Two</h2>')
   })
   test('a table becomes a real table — the whole point of the file', () => {
     const out = markdownToHtml('| a | b |\n|---|---|\n| 1 | 2 |')

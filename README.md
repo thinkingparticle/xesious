@@ -211,9 +211,11 @@ A long answer is **spoken as it is made** rather than after it — but by defaul
 - Any parts that were sent **stay**. **🧹 Remove the parts** on the full file clears
   them if you want that; nothing deletes a voice note on its own, because the full file
   lands while you are most likely still mid-chunk.
-- A **read-along page** comes with it: the answer, the audio, and each block
-  highlighted as it is spoken, with a **section list** in the player bar — tap a
-  heading to seek there and the page scrolls with it. Self-contained, so it works
+- A **read-along page** comes with it: the answer as `answer.html` shows it (lists,
+  tables, code and all), the audio, and each block highlighted as it is spoken, with a
+  **section list** — beside the text on a wide screen, in the player bar on a phone —
+  tap a heading to seek there and the page scrolls with it. `answer.html` has the same
+  table of contents (from three headings). Self-contained, so it works
   offline. Only for answers long enough to arrive as `answer.md`/`answer.html`
   (`TG_REPLY_FILE_CHARS`, default 6000) — it is a companion to those files, and a
   reply short enough to sit inline in the chat gets a voice note and nothing to open.
