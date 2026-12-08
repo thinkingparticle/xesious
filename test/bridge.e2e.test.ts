@@ -4526,6 +4526,26 @@ describe('/private — carry a group topic on in your own DM', () => {
     // Without trust, an unlisted person's DM is not served, link or no link.
     expect(sends(await dm('and now?', GUEST)).some(c => textOf(c).includes('okReply'))).toBe(false)
   }, 20000)
+
+  test('a topic whose transcript Claude Code has deleted still goes private: the DM starts fresh, handed the topic', async () => {
+    // Reported 2026-12-08: a topic quiet for over 30 days answered "no transcript for session …".
+    const e = bridge._sessions()[gKey]
+    const lost = '0dead000-0000-4000-8000-000000000000'
+    e.sessionId = lost
+    mkdirSync(bridge._projectDir(e.cwd), { recursive: true })
+    expect(existsSync(join(bridge._projectDir(e.cwd), `${lost}.jsonl`))).toBe(false)
+    await say('the shipping date moved to Friday')
+    const cs = await privately('/private', BEA)
+    expect(sends(cs).map(textOf).join('\n')).not.toMatch(/Could not/)
+    expect(toDm(cs, 3).length).toBe(1)
+    expect(bridge._privateLinks()['3:main']).toMatchObject({ chat: C, thread: T })
+    expect(bridge._sessions()['3:main'].sessionId).toBeUndefined()
+    // The topic keeps its own binding; its next turn deals with the lost session itself.
+    expect(bridge._sessions()[gKey].sessionId).toBe(lost)
+    expect(sends(await dm('when does it ship?', BEA)).some(c => textOf(c).includes('okReply'))).toBe(true)
+    expect(handed()).toContain('the shipping date moved to Friday')
+    await dm('/private off', BEA)
+  }, 20000)
 })
 
 describe('/private <question> — an answer only the asker sees, where they asked', () => {

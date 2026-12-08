@@ -6591,9 +6591,13 @@ function linkPrivate(userId: number, src: PrivateSource, carry?: { sessionId?: s
   const dmKey = keyFor(userId, undefined)
   const from = carry ? undefined : sessions[gKey]?.sessionId
   let sessionId: string | undefined = carry?.sessionId
-  if (from) {
+  // A topic quiet for long enough has lost its transcript (Claude Code deletes old
+  // ones): the DM starts fresh, as for a topic with no session yet, and is still
+  // handed what the topic said.
+  const gone = !!from && !existsSync(join(projectDir(src.cwd), `${from}.jsonl`))
+  if (from && !gone) {
     sessionId = forkTranscript(src.cwd, from)
-    if (!sessionId) return `no transcript for session ${from.slice(0, 8)} in ${projectDir(src.cwd)}`
+    if (!sessionId) return `could not copy session ${from.slice(0, 8)} in ${projectDir(src.cwd)}`
   }
   const prev = privateLinks[dmKey]
   // Only the DM's own conversation is kept aside; a continuation replaced by another is not.
@@ -6610,7 +6614,7 @@ function linkPrivate(userId: number, src: PrivateSource, carry?: { sessionId?: s
   contextMarks[dmKey] = carry?.mark ?? contextMarks[gKey] ?? 0
   if (TRUST_CHAT_MEMBERS && !ALLOWED_USERS.has(String(userId))) { privateGuests.add(userId); guestChecked.set(userId, Date.now()) }
   topicSessionChanged(dmKey)
-  console.log(`[private] ${gKey} → dm ${userId}${carry ? ` (carrying on private answer session ${sessionId?.slice(0, 8) ?? 'none'})` : sessionId ? ` (session ${from!.slice(0, 8)} forked to ${sessionId.slice(0, 8)})` : ' (no session yet)'}`)
+  console.log(`[private] ${gKey} → dm ${userId}${carry ? ` (carrying on private answer session ${sessionId?.slice(0, 8) ?? 'none'})` : sessionId ? ` (session ${from!.slice(0, 8)} forked to ${sessionId.slice(0, 8)})` : gone ? ` (session ${from!.slice(0, 8)} has no transcript; starting fresh)` : ' (no session yet)'}`)
   return undefined
 }
 
