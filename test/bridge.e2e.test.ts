@@ -1647,6 +1647,24 @@ describe('/fork — a second topic on the same conversation and the same directo
     expect(said).toMatch(/no session/i)
     expect(calls.slice(before).some(c => c.method === 'createForumTopic')).toBe(false)
   }, 15000)
+
+  test('a session whose transcript Claude Code deleted: the fork opens fresh, and says so', async () => {
+    await group('hello again', 96021, 4545)
+    await bridge._drainQueue('-100777:4545')
+    const parent = bridge._sessions()['-100777:4545']
+    parent.sessionId = '0dead111-0000-4000-8000-000000000000'
+    const before = calls.length
+    await group('/fork', 96022, 4545)
+    await new Promise(r => setTimeout(r, 500))
+    const after = calls.slice(before)
+    const created = after.find(c => c.method === 'createForumTopic')
+    expect(created).toBeDefined()
+    const said = after.filter(c => c.method === 'sendMessage').map(c => String(c.payload.text ?? '')).join('\n')
+    expect(said).toMatch(/no longer exists/)
+    expect(said).not.toMatch(/Could not fork/)
+    const forkKey = Object.keys(bridge._sessions()).find(k => k.startsWith('-100777:') && bridge._sessions()[k].cwd === parent.cwd && k !== '-100777:4545' && !bridge._sessions()[k].sessionId)
+    expect(forkKey).toBeDefined()
+  }, 15000)
 })
 
 describe('fan-out: steering a part changes the combined answer', () => {
@@ -4684,6 +4702,24 @@ describe('/private <question> — an answer only the asker sees, where they aske
     // The DM stays the person's own chat: answered, not linked.
     expect(bridge._privateLinks()['1:main']).toBeUndefined()
   }, 20000)
+  test('a session the CLI cannot resume: the private answer is asked again fresh, not an error', async () => {
+    const e = bridge._sessions()[gKey]
+    const kept = e.sessionId
+    // Its transcript seems to be there, but the CLI says it is gone.
+    const pdir = bridge._projectDir(e.cwd)
+    mkdirSync(pdir, { recursive: true })
+    writeFileSync(join(pdir, 'gone-ask0001.jsonl'), '{}\n')
+    e.sessionId = 'gone-ask0001'
+    try {
+      const before = calls.length
+      await ask('what is the status?', ADA)
+      await waitFor(() => calls.slice(before).some(c => c.method === 'editEphemeralMessageText'))
+      const edit = calls.slice(before).find(c => c.method === 'editEphemeralMessageText')!
+      expect(textOf(edit)).toContain('okReply')
+      expect(textOf(edit)).toContain('noResume')
+      expect(textOf(edit)).not.toContain('⚠️')
+    } finally { e.sessionId = kept }
+  }, 20000)
 })
 
 describe('commands that only inform the asker are answered to them alone in a group', () => {
@@ -5213,6 +5249,20 @@ describe('a topic whose saved session no longer exists starts a fresh one, and s
     expect(said(cs).some(x => x.includes('okReply') && x.includes('noResume'))).toBe(true)
     expect(e.prevSessionId ?? bridge._sessions()['1602:main'].prevSessionId).toBe('old-1602bbbb')
   }, 20000)
+  test('its whole folder gone (cleanup deletes it with the last transcript): a fresh one at once', async () => {
+    await incoming(1603, 'hello')
+    const e = bridge._sessions()['1603:main']
+    rmSync(bridge._projectDir(e.cwd), { recursive: true, force: true })
+    e.sessionId = 'old-1603cccc'
+    const cs = await incoming(1603, 'still there?')
+    expect(said(cs).some(x => x.startsWith('ℹ️ The previous conversation here (old-1603) no longer exists'))).toBe(true)
+    expect(said(cs).some(x => x.includes('okReply') && x.includes('noResume'))).toBe(true)
+  }, 20000)
+  test('the built-in profile says how big a sent file can be (50 MB without MTProto)', async () => {
+    await incoming(1604, 'hello')
+    const args: string[] = JSON.parse(readFileSync(LAST_ARGS, 'utf8'))
+    expect(args[args.indexOf('--append-system-prompt') + 1]).toContain('Each file sent here can be at most 50 MB')
+  }, 20000)
 })
 
 describe('tasks: the bridge runs them (phase 1)', () => {
@@ -5327,6 +5377,21 @@ describe('tasks: the bridge runs them (phase 1)', () => {
     expect(textOf(out[1])).toContain('hadResume')
     const args: string[] = JSON.parse(readFileSync(LAST_ARGS, 'utf8'))
     expect(args[args.indexOf('--system-prompt-snapshot') + 1]).toBe('off')
+  }, 20000)
+
+  test('its own session deleted by Claude Code: the run starts a fresh one and keeps it, not failing each time', async () => {
+    const before = calls.length
+    // Hourly, between the clock times of the tests around it.
+    const t = make({ name: 'Journal', prompt: 'Write today', cron: '15 * * * *', session: 'own' })
+    await at('2026-10-18T23:15:00Z')
+    T().store.updateTask(t.id, { sessionId: 'gone-task0001' })
+    await at('2026-10-19T00:15:00Z')
+    const ran = T().store.runsFor(t.id).filter((r: any) => r.state !== 'skipped')
+    expect(ran.length).toBe(2)
+    expect(ran.every((r: any) => r.state === 'succeeded')).toBe(true)
+    expect(posted(before, 'okReply').some(c => textOf(c).includes('noResume'))).toBe(true)
+    expect(T().store.getTask(t.id).sessionId).not.toBe('gone-task0001')
+    T().store.updateTask(t.id, { state: 'done' })   // hourly: not to run on in later tests
   }, 20000)
 
   test('a task that fails twice in a row raises an alert, with a way to run it or pause it', async () => {

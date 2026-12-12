@@ -114,6 +114,27 @@ export function encodeCwd(dir: string): string {
   return dir.replace(/[^a-zA-Z0-9]/g, '-')
 }
 
+// The folders under Claude Code's projects/ that can hold a working directory's
+// sessions. By name: the path with every non-alphanumeric as '-'. A name over 200
+// characters is cut there and given a short suffix of the CLI's own (seen on CLI
+// 2.1.339), so it is found by that prefix; `names` lists projects/ only then.
+export const PROJECT_NAME_MAX = 200
+export function projectFolders(cwd: string, names: () => string[]): string[] {
+  const enc = encodeCwd(cwd)
+  if (enc.length <= PROJECT_NAME_MAX) return [enc]
+  const head = enc.slice(0, PROJECT_NAME_MAX) + '-'
+  return names().filter(n => n === enc || n.startsWith(head))
+}
+
+// What the outbox can deliver, said in the built-in profile. Without it Claude assumes
+// the cloud Bot API's 50 MB cap and splits files that would have gone through whole
+// (over MTProto or a local Bot API server, up to 2 GB).
+export function outboxLimitLine(bigFiles: boolean): string {
+  return bigFiles
+    ? "Files in the outbox can be up to 2 GB each: send them whole; never split, chunk or compress a file to fit Telegram's usual 50 MB bot limit. Over 2 GB, ask first."
+    : 'Each file sent here can be at most 50 MB; for a larger one, say so and ask before splitting it.'
+}
+
 // Parse the args of /sessions or /import into directories. Space-separated, or
 // comma/newline-separated when a path itself contains spaces.
 export function parseDirs(text: string): string[] {

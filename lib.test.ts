@@ -11,7 +11,7 @@ import {
   carryHear,
   effectiveAnswers, effectiveRecords, modeAnswers, foldRecords, sinceMark, replyWindow, contextParts, fitNewest, convLine, conversationPreamble, type ConvRecord,
   SETTINGS, settingDef, resolveSetting, choiceLabel, normalizeUsername, canEditSettings, pinPendingEditor, type EditorPolicy,
-  parseIdList, keyFor, sanitize, encodeCwd, parseDirs, getPathArg, transferText, transferWorthShowing,
+  parseIdList, keyFor, sanitize, encodeCwd, projectFolders, outboxLimitLine, parseDirs, getPathArg, transferText, transferWorthShowing,
   allowedModes, normalizeMode, permissionArgs,
   normalizeModel, MODEL_DEFAULT,
   toolStep, renderSteps, renderStepsHtml, parseStreamLine, THINKING, type Step, runTitle,
@@ -563,6 +563,27 @@ describe('encodeCwd', () => {
   test('non-alphanumerics → dashes (matches ~/.claude/projects encoding)', () => {
     expect(encodeCwd('/home/dev/xesious')).toBe('-home-dev-xesious')
     expect(encodeCwd('a_b.c')).toBe('a-b-c')
+  })
+})
+
+describe('projectFolders', () => {
+  const none = () => { throw new Error('projects/ need not be listed') }
+  test('a path up to 200 characters is its folder, without listing projects/', () => {
+    expect(projectFolders('/home/dev/xesious', none)).toEqual(['-home-dev-xesious'])
+  })
+  test('a longer one is found by its first 200 characters and the CLI\'s own suffix', () => {
+    const cwd = '/tmp/' + 'a'.repeat(120) + '/' + 'b'.repeat(120)
+    const head = encodeCwd(cwd).slice(0, 200)
+    const names = [`${head}-rxuwyw`, '-home-dev-xesious', `${head}x-other`]
+    expect(projectFolders(cwd, () => names)).toEqual([`${head}-rxuwyw`])
+    expect(projectFolders(cwd, () => [])).toEqual([])
+  })
+})
+
+describe('outboxLimitLine', () => {
+  test('2 GB, sent whole, with MTProto or a local Bot API; 50 MB without', () => {
+    expect(outboxLimitLine(true)).toMatch(/up to 2 GB each: send them whole/)
+    expect(outboxLimitLine(false)).toMatch(/at most 50 MB/)
   })
 })
 

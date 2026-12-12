@@ -29,7 +29,7 @@ import { homedir, tmpdir, freemem as osFreemem } from 'node:os'
 import { randomUUID, createHash, timingSafeEqual } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import {
-  parseIdList, keyFor, sanitize, encodeCwd, parseDirs, getPathArg, transferText, transferWorthShowing,
+  parseIdList, keyFor, sanitize, encodeCwd, outboxLimitLine, projectFolders, parseDirs, getPathArg, transferText, transferWorthShowing,
   MODE_HELP, allowedModes, MODEL_ALIASES, MODEL_DEFAULT, normalizeModel,
   EFFORT_LEVELS, EFFORT_DEFAULT, normalizeEffort,
   parseStreamLine, type Step, THINKING, RUN_RECORD, runTitle, conflictAdvice, isNonAnswer, lastAnswerBlock, promoteBlock, stalenessNote,
@@ -240,6 +240,7 @@ function baseProfile(cwd: string, key: string): string {
     '- If a request is ambiguous or needs a decision, ask one clarifying question and stop.',
     '- Assume no editor or file selection is open. Ignore any IDE/editor framing from earlier in this conversation; the user is in a chat.',
     `- Files the user sends are saved in ./${inb}/. To send a file back, put it in ./${out}/ and it is delivered then cleared.`,
+    `- ${outboxLimitLine(!!(LOCAL_API || BIG_FILES))}`,
     ...(TASKS ? ["- This bot can do things later, on a schedule or when something happens, and report here: reminders, Claude runs, commands, digests, and watchers (a small program you write that the bot keeps an eye on). When the person asks for that, use the xesious task_create tool, not TaskCreate (your private to-do list) or CronCreate. It can also create topics and set a topic's folder (topic_create, topic_set_cwd)."] : []),
     ...(TASKS && isTasksHubKey(key) ? ["- This topic is the group's 🗂 Tasks topic: the bot's tasks of every topic are seen and managed here. task_list lists them all; task_get, task_update, task_pause, task_resume, task_delete and task_run_now take any task's id; task_create takes topic to set one up in another topic (it lives, posts and runs there)."] : []),
     ...attributionProfileLines(BRIDGE_NONCE),
@@ -385,13 +386,13 @@ function resumeIdFor(key: string): string | undefined {
   return id
 }
 
-// Whether Claude Code still has a session's transcript. Only a missing file in a
-// project folder that exists counts as gone: the CLI may keep a long path's folder
-// under another name, and a resume it can't do is caught when it says so (lostSession).
+// Whether Claude Code still has a session's transcript. A missing folder counts as
+// gone: the CLI's cleanup deletes a folder with its last transcript, and a long path's
+// renamed folder is found by projectFolders. A resume the CLI still can't do is caught
+// when it says so (lostSession).
 function sessionExists(cwd: string, id: string): boolean {
   if (!cwd) return true
-  const dir = projectDir(cwd)
-  return !existsSync(dir) || existsSync(join(dir, `${id}.jsonl`))
+  return projectFolders(cwd, projectFolderNames).some(n => existsSync(join(CLAUDE_PROJECTS, n, `${id}.jsonl`)))
 }
 // A topic's session that no longer exists (or every message in the topic answers
 // "(claude error)", since the CLI can't resume a session whose transcript
@@ -1398,6 +1399,8 @@ async function editStatusMessage(ctx: Context, msgId: number, body: string, show
 // order silently.
 type RunOpts = {
   onInit?: (sessionId: string) => void
+  // False: a session the CLI can't resume is left to the caller (see runStreaming).
+  lostRetry?: boolean
   effort?: string
   askedBy?: number
   // Fork the resumed session instead of continuing it, so this run gets its own
@@ -1529,7 +1532,17 @@ function prepareGroupMemory(key: string, group: string): { dir: string; cleanup:
   } catch (e) { console.error(`[memory] ${key}: could not prepare the group's memory: ${e}`); return undefined }
 }
 
+// A session the CLI can't resume (its transcript deleted after its folder check
+// passed) is asked again once as a fresh one, for every caller but those that handle
+// it themselves (`lostRetry: false`: a topic's turn, which also tells the topic).
 async function runStreaming(ctx: Context, threadId: number | undefined, key: string, prompt: string, cwd: string, resumeId?: string, mode: string = PERMISSION_MODE, model: string = MODEL, ro: RunOpts = {}): Promise<ClaudeResult> {
+  const res = await runStreamingOnce(ctx, threadId, key, prompt, cwd, resumeId, mode, model, ro)
+  if (!res.lostSession || !resumeId || ro.lostRetry === false || res.stopped) return res
+  console.log(`[claude] ${key}: session ${resumeId.slice(0, 8)} could not be resumed; asking again in a fresh one`)
+  return runStreamingOnce(ctx, threadId, key, prompt, cwd, undefined, mode, model, { ...ro, early: undefined })
+}
+
+async function runStreamingOnce(ctx: Context, threadId: number | undefined, key: string, prompt: string, cwd: string, resumeId?: string, mode: string = PERMISSION_MODE, model: string = MODEL, ro: RunOpts = {}): Promise<ClaudeResult> {
   const { onInit, effort = EFFORT_TIER, askedBy, fork, silent, early } = ro
   const calledAt = Date.now()
   if (!ro.liveCall) deskSessions.get(key)?.close('a turn in its topic outside the call')
@@ -6061,7 +6074,7 @@ async function handlePrompt(ctx: Context, threadId: number | undefined, key: str
   const jobKey = detached ? `${key}#bg-${replyTo ?? newJobId()}` : undefined
   try {
     const res = early?.job.outcome ? await endEarly(ctx, early)
-      : await runStreaming(ctx, threadId, key, framed, cwd, resumeId, mode ?? modeFor(key), modelFor(key), { onInit: background ? undefined : bindSession, effort: effortFor(key), askedBy: replyTo, fork: background, silent: !!kind.auto, early, jobKey, tasksTools: !kind.auto, kind: kind.auto ? 'auto' : background ? 'bg' : 'turn',
+      : await runStreaming(ctx, threadId, key, framed, cwd, resumeId, mode ?? modeFor(key), modelFor(key), { onInit: background ? undefined : bindSession, lostRetry: false, effort: effortFor(key), askedBy: replyTo, fork: background, silent: !!kind.auto, early, jobKey, tasksTools: !kind.auto, kind: kind.auto ? 'auto' : background ? 'bg' : 'turn',
           ...(detached ? { title: runTitle({ kind: 'bg', what: said || prompt, by: ctx.from ? userName(ctx.from) : undefined }), statusReplyTo: replyTo } : {}) })
     if (stopped.has(jobKey ?? key)) {
       stopped.delete(jobKey ?? key)
@@ -6331,7 +6344,13 @@ const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 
 // Claude encodes a cwd by replacing every non-alphanumeric char with '-'.
 // encodeCwd and parseDirs live in ./lib.
-function projectDir(dir: string): string { return join(CLAUDE_PROJECTS, encodeCwd(dir)) }
+function projectFolderNames(): string[] { try { return readdirSync(CLAUDE_PROJECTS) } catch { return [] } }
+// The folder holding a directory's sessions: the one projectFolders finds, else (none
+// yet, or a long path matching several) the plain name.
+function projectDir(dir: string): string {
+  const found = projectFolders(dir, projectFolderNames)
+  return join(CLAUDE_PROJECTS, found.length === 1 ? found[0] : encodeCwd(dir))
+}
 
 // Copy a session's transcript into a NEW session id, and hand back the id.
 //
@@ -6594,7 +6613,7 @@ function linkPrivate(userId: number, src: PrivateSource, carry?: { sessionId?: s
   // A topic quiet for long enough has lost its transcript (Claude Code deletes old
   // ones): the DM starts fresh, as for a topic with no session yet, and is still
   // handed what the topic said.
-  const gone = !!from && !existsSync(join(projectDir(src.cwd), `${from}.jsonl`))
+  const gone = !!from && !sessionExists(src.cwd, from)
   if (from && !gone) {
     sessionId = forkTranscript(src.cwd, from)
     if (!sessionId) return `could not copy session ${from.slice(0, 8)} in ${projectDir(src.cwd)}`
@@ -7890,8 +7909,10 @@ bot.on('message', async ctx => {
     const e = sessions[key]
     if (!e?.sessionId) { await send(ctx, threadId, 'Nothing to fork yet — this topic has no session. Message me once first.'); return }
     const cwd = resolveCwd(ctx, threadId)
-    const newId = forkTranscript(cwd, e.sessionId)
-    if (!newId) { await send(ctx, threadId, `Could not fork: no transcript for session ${e.sessionId.slice(0, 8)} in ${projectDir(cwd)}.`); return }
+    // A session whose transcript Claude Code has deleted: the fork starts fresh, and says so.
+    const lost = !sessionExists(cwd, e.sessionId)
+    const newId = lost ? undefined : forkTranscript(cwd, e.sessionId)
+    if (!newId && !lost) { await send(ctx, threadId, `Could not fork: could not copy session ${e.sessionId.slice(0, 8)} in ${projectDir(cwd)}.`); return }
     const name = forkTopicName({ label: text.split(/\s+/).slice(1).join(' '), parentName: names[key], cwd })
     let tid: number
     try {
@@ -7902,7 +7923,7 @@ bot.on('message', async ctx => {
     // The same directory, deliberately: the conversation being forked is ABOUT the
     // files in it, and its transcript is full of their absolute paths. A fork
     // pointed somewhere else would remember files it cannot see.
-    sessions[tkey] = { cwd, sessionId: newId, updated: new Date().toISOString() }
+    sessions[tkey] = { cwd, ...(newId ? { sessionId: newId } : {}), updated: new Date().toISOString() }
     names[tkey] = name
     // Carry the topic's settings, or a fork silently drops to defaults and looks
     // like the model got worse.
@@ -7927,7 +7948,8 @@ bot.on('message', async ctx => {
     const back = parentNote ? messageLink(chatId, threadId, parentNote.message_id) : undefined
     const from = names[key] ?? 'the topic it came from'
     const forkNote = await ctx.api.sendMessage(chatId, md(
-      `🍴 Forked from ${back ? `[${from}](${back})` : from} — everything said there up to now is context here, and the two carry on separately from this point.\n\n` +
+      (newId ? `🍴 Forked from ${back ? `[${from}](${back})` : from} — everything said there up to now is context here, and the two carry on separately from this point.\n\n`
+        : `🍴 Forked from ${back ? `[${from}](${back})` : from}. Its earlier conversation no longer exists (Claude Code deletes old ones), so this one starts fresh.\n\n`) +
       `Same directory: \`${cwd}\`\n` +
       `Because it is shared, files for THIS topic go in \`./${OUTBOX_DIR}/${tag}/\` and what you send here lands in \`./${INBOX_DIR}/${tag}/\`.`),
       { ...destOpts({ threadId: tid }), parse_mode: 'MarkdownV2', disable_notification: true }).catch(() => null)

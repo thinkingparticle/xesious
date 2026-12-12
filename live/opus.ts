@@ -30,7 +30,7 @@ export function opusFrames(b: Uint8Array): Uint8Array[] | null {
 }
 
 // For tests and the page's framing: frames into one message.
-export function packOpus(frames: Uint8Array[]): Uint8Array {
+export function packOpus(frames: Uint8Array[]): Uint8Array<ArrayBuffer> {
   const out = new Uint8Array(OPUS_MAGIC.length + frames.reduce((s, f) => s + 2 + f.byteLength, 0))
   out.set(OPUS_MAGIC)
   let i = OPUS_MAGIC.length
